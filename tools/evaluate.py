@@ -7,7 +7,7 @@
 
 Reads the run made by ``tools/evolve.py`` (same ``--cases`` and ``--seed``, so
 the split is the same) and writes ``artifacts/runs/<name>/eval/``.  Every
-repairer starts each failure from a restored E_0.
+repairer starts each failure from a restored v0000.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evolve import E0_VERSION, cases_for, make_proposer, open_run   # noqa: E402
+from evolve import BASE_VERSION, cases_for, make_proposer, open_run   # noqa: E402
 
 from relay.eval import RetrievalRepairer, child_experiment, compare, with_hand_range, with_model_range  # noqa: E402
 from relay.loop import LoopConfig                                   # noqa: E402
@@ -32,7 +32,10 @@ def main() -> None:
     ap.add_argument("--name", default="proxy")
     ap.add_argument("--proposer", choices=("grid", "claude"), default="grid")
     ap.add_argument("--model", default="")
-    ap.add_argument("--cases", choices=("e0", "synthetic"), default="e0")
+    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--backend", choices=("cli", "api"), default="cli")
+    ap.add_argument("--cases", choices=("eval", "synthetic"), default="eval")
+    ap.add_argument("--split", choices=("none", "episode"), default="episode")
     ap.add_argument("--budget", type=int, default=LoopConfig.budget)
     ap.add_argument("--checkpoint", type=int, default=None, help="repairer index to test (default: the latest)")
     ap.add_argument("--ranges", action="store_true", help="add the hand-written and model-written range baselines")
@@ -42,10 +45,10 @@ def main() -> None:
     args = ap.parse_args()
 
     run, store, ledger, repairers = open_run(args.name)
-    improvement, held_out, third = cases_for(args.cases, args.seed)
+    improvement, held_out, third = cases_for(args.cases, args.seed, split_mode=args.split)
     cfg = LoopConfig(budget=args.budget, seed=args.seed)
-    proposer = make_proposer(args.proposer, args.model)
-    e0 = store.path(E0_VERSION)
+    proposer = make_proposer(args.proposer, args.model, args.effort, args.backend)
+    base = store.path(BASE_VERSION)
     learned = repairers.load(args.checkpoint)
     initial = Repairer.initial(args.seed)
     out = run / "eval"
@@ -57,14 +60,14 @@ def main() -> None:
                 arms[f"{learned.name}+hand-range"] = with_hand_range(learned)
                 if hasattr(proposer, "propose_range"):
                     arms[f"{learned.name}+model-range"] = with_model_range(learned, proposer)
-            cmp = compare(arms, held_out, e0=e0, runner=runner, proposer=proposer, pool=improvement, cfg=cfg,
+            cmp = compare(arms, held_out, base=base, runner=runner, proposer=proposer, pool=improvement, cfg=cfg,
                           workdir=out / "restored_work", max_failures=args.max_failures)
             cmp.save(out / f"restored_{learned.name}.json")
             for row in cmp.table(ref="I0"):
                 print(json.dumps(row))
         else:
             result = child_experiment({"I0": initial, learned.name: learned}, ledger, held_out, third, store=store,
-                                      e0=e0, runner=runner, proposer=proposer, pool=improvement, cfg=cfg,
+                                      base=base, runner=runner, proposer=proposer, pool=improvement, cfg=cfg,
                                       workdir=out / "child_work")
             (out / f"child_{learned.name}.json").write_text(json.dumps(result.to_json(), indent=1, default=str) + "\n")
             print(json.dumps({"shared_trials": result.shared_trials, "collected": result.collected,

@@ -25,7 +25,17 @@ AGENTICDRIVING_ROOT = Path(
 EVAL_RUN = Path(os.environ.get("RELAY_EVAL_RUN",
                                ARTIFACTS / "carla" / "v0000_sdv2_opus55med_hard10_1204_213930"))
 EVAL_ID = os.environ.get("RELAY_EVAL_ID", "E0000")
-HARNESS_CONFIG = Path(os.environ.get("RELAY_HARNESS_CONFIG", EVAL_RUN / "config.yaml"))
+# The harness config for new CARLA runs and for the proxy verifier. It must drive exactly like the evaluation's own
+# frozen config (EVAL_RUN/config.yaml) and may differ from it only in output-layout keys (episode layout v2);
+# tests/test_paths.py checks that.
+HARNESS_CONFIG = Path(os.environ.get("RELAY_HARNESS_CONFIG", RELAY_ROOT / "configs" / "sparsedrivev2_opus55_medium_cli.yaml"))
+LAYOUT_KEYS = {("carla", "flat_episode_dir"), ("carla", "predictions_dir"), ("carla", "predictions_format"),
+               ("carla", "perception_telemetry_file"), ("carla", "perception_vlm_dir"),
+               ("carla", "recording", "dir_name"),
+               ("agenticdriving", "recovery_selector", "explain_dir_name"),
+               ("agenticdriving", "recovery_selector", "select_dir_name"),
+               ("agenticdriving", "semantic_takeover", "debug_dir_name"),
+               ("agenticdriving", "stop_sign", "debug_dir_name")}
 
 CARLA_ROOT = Path(os.environ.get("CARLA_ROOT", "/data/jiageng/f2d_carla"))
 FAIL2DRIVE_ROOT = Path(os.environ.get("FAIL2DRIVE_ROOT", "/data/jiageng/fail2drive"))

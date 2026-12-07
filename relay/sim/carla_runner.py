@@ -76,6 +76,14 @@ class CarlaRunner:
 
     def _write_config(self, path: Path) -> None:
         source = Path(self.config) if self.config else HARNESS_CONFIG
+        import yaml
+
+        carla = (yaml.safe_load(source.read_text()) or {}).get("carla") or {}
+        if not carla.get("flat_episode_dir"):
+            # prepare() asks the launcher for EPISODE_LAYOUT=v2; an agent config without the v2 keys would write the
+            # legacy tree into it and leave a run that is neither layout.
+            raise ValueError(f"{source}: carla.flat_episode_dir is not set; new runs use episode layout v2 "
+                             "(use configs/sparsedrivev2_opus55_medium_cli.yaml or add the v2 keys)")
         if not self.system2:
             shutil.copy2(source, path)
             return
