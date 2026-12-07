@@ -44,12 +44,12 @@ def test_statistics():
 
 
 def test_every_repairer_starts_from_the_original_library(ctx, tmp_path):
-    e0 = ctx.store.path("v0000")
+    base = ctx.store.path("v0000")
     repairers = {"I0": Repairer.initial(), "hand": with_hand_range(Repairer.initial())}
     held_out = [_case(ctx, n) for n in ("cyclist", "cyclist_far", "open_road")]
-    cmp = compare(repairers, held_out, e0=e0, runner=ctx.runner, proposer=ctx.proposer, pool=ctx.pool, cfg=CFG,
+    cmp = compare(repairers, held_out, base=base, runner=ctx.runner, proposer=ctx.proposer, pool=ctx.pool, cfg=CFG,
                   workdir=tmp_path / "restored", log=lambda *_: None)
-    assert cmp.skipped == [_case(ctx, "open_road").id]              # E_0 does not fail there
+    assert cmp.skipped == [_case(ctx, "open_road").id]              # v0000 does not fail there
     assert len(cmp.failures) == 2 and all(len(v) == 2 for v in cmp.attempts.values())
     # nothing carried over: the second failure was investigated too, and the store under test is untouched
     assert all(a.trials >= 1 for a in cmp.attempts["I0"])
@@ -116,11 +116,11 @@ def test_ledger_prefix_keeps_ids_and_the_chain(ctx, tmp_path):
 
 
 def test_child_experiment(ctx, tmp_path):
-    e0 = ctx.store.path("v0000")
+    base = ctx.store.path("v0000")
     fresh = [_case(ctx, "cyclist"), _case(ctx, "hidden_post")]
     third = [_case(ctx, "cyclist_far")]
     collectors = {"I0": Repairer.initial(), "hand": with_hand_range(Repairer.initial())}
-    out = child_experiment(collectors, ctx.ledger, fresh, third, store=ctx.store, e0=e0, runner=ctx.runner,
+    out = child_experiment(collectors, ctx.ledger, fresh, third, store=ctx.store, base=base, runner=ctx.runner,
                            proposer=ctx.proposer, pool=ctx.pool, cfg=CFG, workdir=tmp_path / "child",
                            log=lambda *_: None)
     assert out.shared_trials == 0 and set(out.collected) == {"I0", "hand"}

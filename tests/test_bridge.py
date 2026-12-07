@@ -124,27 +124,36 @@ def test_a_carla_job_is_prepared_not_started(tmp_path, monkeypatch):
     assert job.env["RELAY_LIBRARY"].endswith("v0000") and job.command[-1] != "" and "--gpus" in job.command
     assert not any("KEY" in k for k in job.env)                          # no secret is written to disk
     assert not (job.run_dir / "supervisor.log").exists()
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(RuntimeError):
-        runner.launch(job)
+
+    def no_launch(*args, **kwargs):          # a test must never start CARLA, whatever the config's backend
+        raise AssertionError("launch reached subprocess.Popen")
+
+    monkeypatch.setattr(subprocess, "Popen", no_launch)
+    import yaml
+
+    if yaml.safe_load((job.run_dir / "config.yaml").read_text())["agenticdriving"]["recovery_selector"]["backend"] == "anthropic":
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        with pytest.raises(RuntimeError):             # System 2 needs the key: refused before anything starts
+            runner.launch(job)
 
 
 def test_the_install_rule_reads_two_carla_runs():
-    from relay.paths import E0_RUN
+    from relay.paths import EVAL_RUN
     from relay.sim.carla_runner import confirm
 
-    if not (E0_RUN / "res").exists():
-        pytest.skip("the E_0 run is not on this machine")
-    results = CarlaRunner.results(E0_RUN)
-    assert len(results) == 200 and {r.outcome for r in results} <= {"success", "collision", "stall"}
-    assert sum(r.outcome == "success" for r in results) == 170             # the formal 0923 result
+    if not (EVAL_RUN / "episodes_requested.json").exists():
+        pytest.skip("the evaluation run is not on this machine")
+    results = CarlaRunner.results(EVAL_RUN)
+    # E0000: 10 requested, 1032 never started (no record), 1019 re-run elsewhere -> 9 scored, 3 completed
+    assert len(results) == 9 and {r.outcome for r in results} <= {"success", "collision", "stall"}
+    assert sum(r.outcome == "success" for r in results) == 3
     assert any(r.triggers_per_km for r in results)
     failed = [r.case for r in results if r.outcome != "success"][:3]
-    verdict = confirm(E0_RUN, E0_RUN, failed)                             # a run against itself changes nothing
+    verdict = confirm(EVAL_RUN, EVAL_RUN, failed)                             # a run against itself changes nothing
     assert verdict.kind == "rejected" and not verdict.checks["target"] and verdict.checks["regression"]
     assert verdict.metrics["dS_tgt"] == 0.0 and verdict.metrics["dc1"] == 0.0
     with pytest.raises(ValueError):
-        confirm(E0_RUN, E0_RUN, ["no_such_route"])
+        confirm(EVAL_RUN, EVAL_RUN, ["no_such_route"])
 
 
 def test_the_harness_grid_and_specs_follow_the_library(tmp_path):
@@ -193,11 +202,12 @@ HARNESS_PY = "/data/jiageng/envs/fail2drive/bin/python"
 
 
 def test_the_real_orchestrator_searches_the_library_grid(tmp_path):
-    """AgenticDriving's own temporal tree search (E_0 snapshot), with the overlay installed."""
-    from relay.paths import E0_SOURCE
+    """AgenticDriving's own temporal tree search (the harness tree in use), with the overlay installed."""
+    from relay.paths import AGENTICDRIVING_ROOT, HARNESS_CONFIG
 
-    if not (E0_SOURCE / "agenticdriving" / "orchestrator.py").exists() or not os.path.exists(HARNESS_PY):
-        pytest.skip("the E_0 source snapshot or the harness environment is not on this machine")
+    if (not (AGENTICDRIVING_ROOT / "agenticdriving" / "orchestrator.py").exists() or not os.path.exists(HARNESS_PY)
+            or not HARNESS_CONFIG.exists()):
+        pytest.skip("the harness tree, its environment or the evaluation's harness config is not on this machine")
     import inspect
 
     env_add = bridge.write_overlay(tmp_path / "overlay")
@@ -205,8 +215,8 @@ def test_the_real_orchestrator_searches_the_library_grid(tmp_path):
 import json, logging, types
 import agenticdriving.orchestrator as O
 from agenticdriving.verifiers import create_verifier
-from relay.sim.verifier import e0_settings
-cfg, _ = e0_settings()
+from relay.sim.verifier import harness_settings
+cfg, _ = harness_settings()
 info, agents = harness_input(ahead_m=14.0)
 agents[0]["agent_vel_vec"] = [0.0, 0.0]
 specs = O.get_recovery_sequence_action_specs(["creep", "back_left", "lane_bypass_left"])
@@ -227,7 +237,7 @@ print(json.dumps({a: [r.eligible, len(r.leaves), [l.profile.get("profile_kind") 
 '''
     env = {k: v for k, v in os.environ.items() if k not in ("RELAY_LIBRARY", "RELAY_TRACE_DIR")}
     env.update(RELAY_LIBRARY=str(RELAY_ROOT / "library" / "v0000"), RELAY_TRACE_DIR=str(tmp_path / "trace"),
-               PYTHONPATH=os.pathsep.join([str(E0_SOURCE), env_add["PYTHONPATH"], str(RELAY_ROOT)]))
+               PYTHONPATH=os.pathsep.join([str(AGENTICDRIVING_ROOT), env_add["PYTHONPATH"], str(RELAY_ROOT)]))
     run = subprocess.run([HARNESS_PY, "-c", code], env=env, capture_output=True, text=True, cwd=tmp_path, timeout=300)
     assert run.returncode == 0, run.stderr[-2000:]
     out = json.loads(run.stdout.strip().splitlines()[-1])

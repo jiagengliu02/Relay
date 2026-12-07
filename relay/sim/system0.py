@@ -1,7 +1,7 @@
 """System 0 as it tracks a committed recovery plan.
 
-A port of the E_0 controller (``adapters/carla_agent/control/sparsedrivev2_pid.py``
-in the 0923 source snapshot), restricted to what it does while a primitive is
+A port of the harness controller (``adapters/carla_agent/control/sparsedrivev2_pid.py``
+in the AgenticDriving tree), restricted to what it does while a primitive is
 held: decode the current phase of the plan from its signed speed rows, run the
 SparseDriveV2 PID on that phase, and blend the feedback steer with the plan's
 own wheel angle.  Gains, clamps and the order of the post-processing steps are

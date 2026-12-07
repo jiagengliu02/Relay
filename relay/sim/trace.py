@@ -1,26 +1,28 @@
 """Read one AgenticDriving episode into arrays: the failure trace of the paper.
 
-Sources inside ``episodes/<name>/scenarios/RouteScenario_<id>/``:
+Sources (paths per layout in :mod:`relay.sim.layout`; both layouts are read):
 
-* ``predictions/NNNNN.json`` (20 Hz): selected source, plan, applied control,
-  ego speed, verifier verdict.
-* ``perception_telemetry.jsonl`` (5 Hz, every 4th frame): ego world pose.
+* predictions (20 Hz; v2 ``trace/predictions.jsonl``, legacy
+  ``scenarios/RouteScenario_<id>/predictions/NNNNN.json``): selected source,
+  plan, applied control, ego speed, verifier verdict.
+* perception telemetry (5 Hz, every 4th frame; v2 ``trace/perception.jsonl``,
+  legacy ``perception_telemetry.jsonl``): ego world pose.
   ``ego_rot`` is ``[roll, pitch, yaw]`` in radians.
-* ``recovery_select/`` : the System 2 decisions (prompt, answer, scorecard).
+* System 2 decisions (v2 ``vlm/recovery_select/``, legacy ``recovery_select/``).
 
 Frames, not timestamps, are the shared clock (CARLA runs at 20 Hz, 0.05 s).
 """
 from __future__ import annotations
 
-import glob
 import json
 import math
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from relay.sim.layout import Episode
 
 FRAME_DT = 0.05
 
@@ -70,11 +72,19 @@ class EpisodeTrace:
         return idx
 
 
+def _episode(episode_dir: Path) -> Episode:
+    episode_dir = Path(episode_dir)
+    return Episode(episode_dir.parent.parent, episode_dir.name)
+
+
 def _scenario_dir(episode_dir: Path) -> Path:
-    dirs = sorted((episode_dir / "scenarios").glob("RouteScenario_*"))
-    if len(dirs) != 1:
-        raise FileNotFoundError(f"expected one scenario under {episode_dir}, got {dirs}")
-    return dirs[0]
+    """Directory the agent wrote into (legacy: scenarios/RouteScenario_<id>/, v2: the episode dir)."""
+    return _episode(episode_dir).scenario_dir
+
+
+def _telemetry_file(scenario_dir: Path) -> Path:
+    legacy = Path(scenario_dir) / "perception_telemetry.jsonl"
+    return legacy if legacy.exists() else Path(scenario_dir) / "trace" / "perception.jsonl"
 
 
 def _f(value, default=float("nan")) -> float:
@@ -88,7 +98,7 @@ def _f(value, default=float("nan")) -> float:
 def load_poses(scenario_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
     """5 Hz ego poses of a scenario: frames [M] and ``x, y, z, roll, pitch, yaw`` [M, 6] (rad)."""
     pf, pose = [], []
-    tele = Path(scenario_dir) / "perception_telemetry.jsonl"
+    tele = _telemetry_file(scenario_dir)
     if tele.exists():
         with open(tele) as fh:
             for line in fh:
@@ -109,9 +119,10 @@ def load_poses(scenario_dir: Path) -> Tuple[np.ndarray, np.ndarray]:
 def load_episode(episode_dir: Path, keep_plans: str = "commit") -> EpisodeTrace:
     """Load an episode. ``keep_plans``: ``commit`` (recovery commits), ``all`` or ``none``."""
     episode_dir = Path(episode_dir)
-    sdir = _scenario_dir(episode_dir)
-    files = sorted(glob.glob(str(sdir / "predictions" / "*.json")))
-    n = len(files)
+    ep = _episode(episode_dir)
+    sdir = ep.scenario_dir
+    records = list(ep.predictions())
+    n = len(records)
     frame = np.zeros(n, dtype=np.int64)
     t = np.zeros(n)
     speed = np.zeros(n)
@@ -125,9 +136,7 @@ def load_episode(episode_dir: Path, keep_plans: str = "commit") -> EpisodeTrace:
     vpass = np.zeros(n, dtype=bool)
     source: List[str] = []
     plans: Dict[int, np.ndarray] = {}
-    for i, path in enumerate(files):
-        with open(path) as fh:
-            d = json.load(fh)
+    for i, d in enumerate(records):
         ctrl = d.get("control") or {}
         frame[i] = int(d["frame_index"])
         t[i] = _f(d.get("timestamp"), 0.0)

@@ -1,7 +1,7 @@
 """Where a primitive's arguments are chosen: a verifier-scored grid over its ranges.
 
-In E_0 System 2 does not pick numbers.  With ``temporal_tree_search`` on (the
-0923 configuration), the harness expands a small grid of argument profiles per
+In the evaluated harness System 2 does not pick numbers.  With ``temporal_tree_search`` on (the
+harness configuration in use), the harness expands a small grid of argument profiles per
 candidate primitive (``temporal_tree_budget_per_primitive = 18`` leaves),
 materializes each, scores it with the PDMS verifier, and keeps the best leaf
 that passes; System 2 only picks among the primitives that have such a leaf and
@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from relay.library.spec import Arg, Primitive
 
-TREE_BUDGET = 18                 # temporal_tree_budget_per_primitive in the E_0 config
+TREE_BUDGET = 18                 # temporal_tree_budget_per_primitive in the harness config
 
 
 def _axis(lo: float, hi: float) -> Tuple[float, ...]:

@@ -69,7 +69,7 @@ def test_candidate_rules():
 
 
 # ----------------------------------------------------------------------------- ledger
-FAILURE = Failure(id="0923/Base_Construction_0021@608", episode="Base_Construction_0021", source="0923",
+FAILURE = Failure(id="E0000/Base_CustomObstacles_0020@321", episode="Base_CustomObstacles_0020", source="E0000",
                   primitive="lane_bypass", symptom="lag_then_abort", frame=608)
 PRED = Prediction("heading_error_deg", "decrease", where="enter", by=2.0)
 

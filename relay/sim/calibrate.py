@@ -1,9 +1,8 @@
-"""Fit the proxy vehicle (``relay.sim.vehicle``) to CARLA logs of the E_0 run.
+"""Fit the proxy vehicle (``relay.sim.vehicle``) to CARLA logs of the evaluation run (``relay.paths.EVAL_RUN``).
 
-Data: the 0923 episodes give 20 Hz commands and speed, and 5 Hz world poses.
-Split: the 170 successful routes are used for fitting; the 30 failed routes
-(the ones Relay repairs) are held out, and so are the scripted Route 21 runs
-(``relay.sim.validate``).
+Data: the evaluation's episodes give 20 Hz commands and speed, and 5 Hz world poses.
+Split: the routes the evaluation completed are used for fitting; the failed
+routes (the ones Relay repairs) are held out and the fit is scored on them.
 
 * Steering (four numbers) is fitted on the yaw error of 3 s rollouts driven by
   the logged steer commands and the logged speed; the position of the logged
@@ -25,13 +24,13 @@ from typing import Dict, List, Tuple
 import numpy as np
 from scipy.optimize import least_squares
 
-from relay.e0.index import load_outcomes
-from relay.paths import ARTIFACTS, E0_RUN
+from relay.sim.outcomes import load_outcomes
+from relay.paths import ARTIFACTS, EVAL_ID, EVAL_RUN
 from relay.sim.vehicle import (HISTORY, TICK, SpeedModel, VehicleParams, advance_pose,
                                  steer_update, yaw_rate)
 from relay.sim.trace import load_episode, wrap
 
-CACHE = ARTIFACTS / "cache" / "e0_dynamics"
+CACHE = ARTIFACTS / "cache" / "dynamics" / EVAL_ID
 LAT_FIELDS = ["steer_tau_s", "steer_rate_dps", "steer_gain", "understeer"]
 LAT_BOUNDS = ([0.01, 10.0, 0.3, 0.0], [1.0, 720.0, 2.0, 0.05])
 HORIZONS = (20, 40, 60)          # ticks at which a speed replay is scored
@@ -46,7 +45,7 @@ def episode_arrays(episode: str) -> Dict[str, np.ndarray]:
     path = CACHE / f"{episode}.npz"
     if path.exists():
         return dict(np.load(path))
-    tr = load_episode(E0_RUN / "episodes" / episode, keep_plans="none")
+    tr = load_episode(EVAL_RUN / "episodes" / episode, keep_plans="none")
     pf = tr.pose_frame.astype(np.int64)
     pose = tr.pose_xyyaw
     # the gear is not logged: reverse travel is displacement against the heading
@@ -279,7 +278,7 @@ def main() -> None:
         "on_fit_routes": evaluate(params, model, fit_eps[::3]),
         "on_held_out_routes": evaluate(params, model, test_eps),
     }
-    params.save(args.out / "vehicle_params.json", report=report, source=str(E0_RUN))
+    params.save(args.out / "vehicle_params.json", report=report, source=str(EVAL_RUN))
     model.save(args.out / "speed_model.npz")
     print(json.dumps({"params": params.to_json(), **report}, indent=2))
 

@@ -2,14 +2,14 @@
 
 For every held-out failure g, each repairer is given
 
-* a fresh copy of the original executor E_0 (its own library root, so nothing
+* a fresh copy of the starting library v0000 (its own library root, so nothing
   an earlier failure or another repairer installed carries over),
 * the same proposer M, tools Q and trial budget B,
 * the same random draws (the investigation is seeded by the failure, not by
   the repairer),
 
 and its investigation is run as in a round.  A repair it installs is then
-audited against E_0 on seeds no investigation ever uses (``AUDIT_SEED0``...):
+audited against v0000 on seeds no investigation ever uses (``AUDIT_SEED0``...):
 
     Y_g(I; B) = 1  iff  a repair was installed within B trials
                         and, on the audit seeds, dS_tgt > 0 and dS_reg >= -delta_S.
@@ -55,7 +55,7 @@ from relay.structure.proposer import Proposer
 class Attempt:
     failure: str
     repairer: str
-    failing: bool = True                 # E_0 fails on it (otherwise there is nothing to repair)
+    failing: bool = True                 # v0000 fails on it (otherwise there is nothing to repair)
     trials: int = 0
     outcomes: List[str] = field(default_factory=list)
     installed: bool = False
@@ -64,7 +64,7 @@ class Attempt:
     repaired: bool = False               # Y_g(I; B)
     rollouts: int = 0
     proposals: int = 0
-    change: str = ""                     # diff of the installed repair against E_0
+    change: str = ""                     # diff of the installed repair against v0000
 
     def within(self, budget: int) -> bool:
         """Y_g(I; b) for a budget b <= B (the first b trials of the same investigation)."""
@@ -74,36 +74,36 @@ class Attempt:
         return dict(vars(self))
 
 
-def restored_store(e0: Path, root: Path) -> LibraryStore:
-    """A library root that holds E_0 and nothing else (the version keeps its name)."""
-    e0, root = Path(e0), Path(root)
+def restored_store(base: Path, root: Path) -> LibraryStore:
+    """A library root that holds v0000 and nothing else (the version keeps its name)."""
+    base, root = Path(base), Path(root)
     if root.exists():
         shutil.rmtree(root)
-    shutil.copytree(e0, root / e0.name, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(base, root / base.name, ignore=shutil.ignore_patterns("__pycache__"))
     return LibraryStore(root)
 
 
-def attempt(repairer: Repairer, case: Case, *, e0: Path, runner: Runner, proposer: Proposer, pool: Sequence[Case],
+def attempt(repairer: Repairer, case: Case, *, base: Path, runner: Runner, proposer: Proposer, pool: Sequence[Case],
             cfg: LoopConfig, workdir: Path, ledger: Optional[Ledger] = None, t: int = 0,
             audit_pool: Optional[Sequence[Case]] = None) -> Attempt:
-    """One repairer on one failure, starting from E_0.
+    """One repairer on one failure, starting from v0000.
 
     ``pool`` supplies the regression cases of the investigation; ``audit_pool``
     those of the audit (default: the same cases, on the audit seeds).
     """
     tag = hashlib.sha256(f"{repairer.name}|{case.id}".encode()).hexdigest()[:12]
     work = Path(workdir) / tag
-    store = restored_store(e0, work / "library")
-    e0_dir = store.path()
+    store = restored_store(base, work / "library")
+    base_dir = store.path()
     own_ledger = ledger is None
     if own_ledger:                                        # (an empty ledger is falsy: test for None)
         ledger = Ledger(work / "ledger.jsonl")
     ctx = Context(store, ledger, runner, proposer, [c for c in pool if c.id != case.id], cfg, reroute={})
-    ctx.reroute.clear()                                   # routes learned elsewhere do not apply to E_0
+    ctx.reroute.clear()                                   # routes learned elsewhere do not apply to v0000
     out = Attempt(case.id, repairer.name)
     rollouts0 = runner.rollouts
     try:
-        failures, _ = collect(runner, e0_dir, [case])
+        failures, _ = collect(runner, base_dir, [case])
         if not failures:
             out.failing = False
             return out
@@ -111,11 +111,11 @@ def attempt(repairer: Repairer, case: Case, *, e0: Path, runner: Runner, propose
         out.trials, out.outcomes, out.proposals = len(inv.trials), list(inv.outcomes), inv.proposals
         if inv.installed:
             out.installed, out.installed_at = True, len(inv.trials)
-            out.change = store.diff(e0_dir.name, inv.installed)
+            out.change = store.diff(base_dir.name, inv.installed)
             actx = ctx if audit_pool is None else Context(
                 store, ledger, runner, proposer, [c for c in audit_pool if c.id != case.id], cfg, reroute={})
-            regression = actx.regression_for(case, e0_dir)
-            paired = rehearse(runner, e0_dir, store.path(inv.installed), [case], regression,
+            regression = actx.regression_for(case, base_dir)
+            paired = rehearse(runner, base_dir, store.path(inv.installed), [case], regression,
                               seeds=range(AUDIT_SEED0, AUDIT_SEED0 + cfg.audit_seeds),
                               regression_seeds=range(AUDIT_SEED0, AUDIT_SEED0 + cfg.regression_seeds),
                               candidate_target=[ctx.routed(case)])
@@ -163,7 +163,7 @@ class Comparison:
     budget: int
     failures: List[str]                              # the failures every repairer was scored on
     attempts: Dict[str, List[Attempt]]               # repairer name -> one attempt per failure, same order
-    skipped: List[str] = field(default_factory=list)  # held-out cases E_0 does not fail on
+    skipped: List[str] = field(default_factory=list)  # held-out cases v0000 does not fail on
 
     def y(self, name: str, budget: Optional[int] = None) -> List[float]:
         b = self.budget if budget is None else budget
@@ -205,18 +205,18 @@ class Comparison:
         path.write_text(json.dumps(self.to_json(), indent=1, default=str) + "\n")
 
 
-def compare(repairers: Mapping[str, Repairer], held_out: Sequence[Case], *, e0: Path, runner: Runner,
+def compare(repairers: Mapping[str, Repairer], held_out: Sequence[Case], *, base: Path, runner: Runner,
             proposer: Proposer, pool: Sequence[Case], cfg: LoopConfig, workdir: Path,
             audit_pool: Optional[Sequence[Case]] = None, max_failures: Optional[int] = None,
             log=print) -> Comparison:
-    """Every repairer on every held-out failure of E_0, each time from a restored E_0."""
-    failures, _passing = collect(runner, Path(e0), list(held_out))
+    """Every repairer on every held-out failure of v0000, each time from a restored v0000."""
+    failures, _passing = collect(runner, Path(base), list(held_out))
     failing = [f.case for f in failures][:max_failures]
     out = Comparison(cfg.budget, [c.id for c in failing], {name: [] for name in repairers},
                      [c.id for c in held_out if c.id not in {f.case.id for f in failures}])
     for case in failing:
         for name, repairer in repairers.items():
-            a = attempt(repairer, case, e0=e0, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
+            a = attempt(repairer, case, base=base, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
                         workdir=Path(workdir) / name, audit_pool=audit_pool)
             a.repairer = name
             out.attempts[name].append(a)

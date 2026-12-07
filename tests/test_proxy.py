@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-from relay.paths import ARTIFACTS, STAGED_RUNS
+from relay.paths import ARTIFACTS
 from relay.sim.vehicle import HISTORY, Vehicle, VehicleState
 
 PROXY = ARTIFACTS / "proxy"
@@ -62,12 +62,3 @@ def test_batched_rollouts_match_single_ones(vehicle):
     one = run(vehicle, VehicleState.at(v=6.0), 20, brake=1.0, steer=-0.2)
     assert both.thr_hist.shape == (2, HISTORY)
     assert np.allclose([both.x[1], both.y[1], both.yaw[1], both.v[1]], [one.x[0], one.y[0], one.yaw[0], one.v[0]])
-
-
-@pytest.mark.skipif(not STAGED_RUNS.exists(), reason="Route 21 staged runs not available")
-def test_route21_counter_steer_outcomes(vehicle):
-    from relay.sim.validate import check, load_run, verdict
-    results = [check(vehicle, load_run(STAGED_RUNS / name)) for name in ("t1_cs05", "t1_cs10")]
-    assert results[0]["predict"]["aborted_row"] == results[0]["carla"]["aborted_row"] == 5
-    assert results[1]["predict"]["aborted_row"] is None
-    assert verdict(results)["go"]

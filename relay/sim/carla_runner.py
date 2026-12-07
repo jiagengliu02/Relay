@@ -8,9 +8,9 @@ AgenticDriving and does not replace any of it:
 * the library reaches the harness through the overlay of
   :mod:`relay.library.bridge` (``PYTHONPATH`` + ``RELAY_LIBRARY``);
 * routes are launched with AgenticDriving's own supervisor
-  (``scripts/supervise_claude_eval.py``), the one that produced E_0, on a run
-  directory prepared here from the E_0 config;
-* results are read back from the run directory with the E_0 indexer.
+  (``scripts/supervise_claude_eval.py``), on a run
+  directory prepared here from a harness config;
+* results are read back from the run directory with relay.sim.outcomes.
 
 ``prepare`` writes the run directory and returns the command and environment;
 ``launch`` starts it.  Launching needs GPUs, CARLA and a model key in the
@@ -22,9 +22,8 @@ the route's success bit, c_1 is recovery triggers per kilometre and c_2 the
 recovery time of the route.
 
 ``confirm`` applies the install rule to two finished runs of the same routes
-(the installed version and its candidate successor).  The reference run must
-itself go through the bridge: the 0923 results were produced by the harness's
-own primitives, not by library v0000, so they are not the "before" side.
+(the installed version and its candidate successor).  Both runs must
+go through the bridge, so that each side is the library version it names.
 """
 from __future__ import annotations
 
@@ -39,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from relay.library import bridge
-from relay.paths import AGENTICDRIVING_ROOT, ARTIFACTS, E0_CONFIG
+from relay.paths import AGENTICDRIVING_ROOT, ARTIFACTS, HARNESS_CONFIG
 from relay.rehearsal.gate import Thresholds, Verdict, judge
 from relay.rehearsal.paired import Paired, Side
 from relay.sim.runner import Result
@@ -70,16 +69,19 @@ class CarlaRunner:
     instances_per_gpu: int = 1
     # Overrides of ``agenticdriving.recovery_selector`` (System 2), e.g.
     # {"backend": "claude_cli", "model_id": "claude-opus-5-5", "claude_effort": "medium"}.
-    # Empty: System 2 exactly as in the E_0 config.
+    # Empty: System 2 exactly as in the harness config.
     system2: Dict[str, Any] = field(default_factory=dict)
+    # Harness config the run starts from; None: relay.paths.HARNESS_CONFIG (the evaluation run's config.yaml).
+    config: Optional[Path] = None
 
     def _write_config(self, path: Path) -> None:
+        source = Path(self.config) if self.config else HARNESS_CONFIG
         if not self.system2:
-            shutil.copy2(E0_CONFIG, path)
+            shutil.copy2(source, path)
             return
         import yaml
 
-        config = yaml.safe_load(E0_CONFIG.read_text())
+        config = yaml.safe_load(source.read_text())
         selector = config["agenticdriving"]["recovery_selector"]
         unknown = sorted(set(self.system2) - set(selector))
         if unknown:
@@ -96,8 +98,10 @@ class CarlaRunner:
         self._write_config(run / "config.yaml")
         (run / "episodes_requested.json").write_text(json.dumps({"episodes": list(episodes)}, indent=1) + "\n")
         overlay = bridge.write_overlay(run / "overlay")
+        # EPISODE_LAYOUT=v2: everything of one episode under episodes/<name>/
+        # (see relay/sim/layout.py); the primitive trace follows it there.
         env = {"PYTHONPATH": overlay["PYTHONPATH"], "RELAY_LIBRARY": str(library),
-               "RELAY_TRACE_DIR": str(run / "relay_trace"), "CLAUDE_DYNAMIC_QUEUE": "1",
+               "EPISODE_LAYOUT": "v2", "CLAUDE_DYNAMIC_QUEUE": "1",
                "PERSISTENT_VLM_WORKER": "0", "NUMBA_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
                "MKL_NUM_THREADS": "1"}
         cmd = [self.python, "-u", str(self.agenticdriving / SUPERVISOR), str(run),
@@ -136,7 +140,7 @@ class CarlaRunner:
         """
         import numpy as np
 
-        from relay.e0.index import load_outcomes
+        from relay.sim.outcomes import load_outcomes
         from relay.sim.segments import recovery_segments
         from relay.sim.trace import FRAME_DT, load_episode
 

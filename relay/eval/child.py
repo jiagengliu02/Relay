@@ -1,7 +1,7 @@
 """Following a decision into the next generation: do an experienced repairer's trials teach a successor more?
 
 Let A be a shared starting ledger and D a set of fresh failures.  A collector
-I investigates every failure of D (from a restored E_0, with the usual budget),
+I investigates every failure of D (from a restored v0000, with the usual budget),
 which adds its trials L_D(I) to a private copy of A.  The collector is then
 discarded and a child is fitted from scratch on what it left behind:
 
@@ -48,21 +48,21 @@ class ChildResult:
                 "comparison": self.comparison.to_json() if self.comparison else None}
 
 
-def collect_on(collector: Repairer, fresh: Sequence[Case], ledger: Ledger, *, t: int, e0: Path, runner: Runner,
+def collect_on(collector: Repairer, fresh: Sequence[Case], ledger: Ledger, *, t: int, base: Path, runner: Runner,
                proposer: Proposer, pool: Sequence[Case], cfg: LoopConfig, workdir: Path) -> List[Attempt]:
-    """Let ``collector`` investigate the failures of E_0 among ``fresh``; its trials are appended to ``ledger``."""
-    failures, _ = collect(runner, Path(e0), list(fresh))
-    return [attempt(collector, f.case, e0=e0, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
+    """Let ``collector`` investigate the failures of v0000 among ``fresh``; its trials are appended to ``ledger``."""
+    failures, _ = collect(runner, Path(base), list(fresh))
+    return [attempt(collector, f.case, base=base, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
                     workdir=workdir, ledger=ledger, t=t) for f in failures]
 
 
 def child_experiment(collectors: Mapping[str, Repairer], shared: Ledger, fresh: Sequence[Case],
-                     third: Sequence[Case], *, store: LibraryStore, e0: Path, runner: Runner, proposer: Proposer,
+                     third: Sequence[Case], *, store: LibraryStore, base: Path, runner: Runner, proposer: Proposer,
                      pool: Sequence[Case], cfg: LoopConfig, workdir: Path, log=print) -> ChildResult:
     """Collect on ``fresh`` with each collector, fit a child from each ledger, compare the children on ``third``.
 
     ``store`` is the library store the records of ``shared`` refer to (their
-    parents are rebuilt from it when the range policy is refit); ``e0`` is the
+    parents are rebuilt from it when the range policy is refit); ``base`` is the
     version every collector and every child starts from.
     """
     workdir = Path(workdir)
@@ -76,7 +76,7 @@ def child_experiment(collectors: Mapping[str, Repairer], shared: Ledger, fresh: 
     collection: Dict[str, List[Attempt]] = {}
     for name, collector in collectors.items():
         ledgers[name] = shared.fork(workdir / name / "collected.jsonl")
-        collection[name] = collect_on(collector, fresh, ledgers[name], t=t, e0=e0, runner=runner, proposer=proposer,
+        collection[name] = collect_on(collector, fresh, ledgers[name], t=t, base=base, runner=runner, proposer=proposer,
                                       pool=pool, cfg=cfg, workdir=workdir / name / "restored")
         log(f"[child] collector {name}: {ledgers[name].trial_count() - n_shared} trials on "
             f"{len(collection[name])} failures")
@@ -95,6 +95,6 @@ def child_experiment(collectors: Mapping[str, Repairer], shared: Ledger, fresh: 
         log(f"[child] child of {name}: ranker n={child.ranker.n} fitted={child.ranker.fitted}, "
             f"{len(child.plays)} plays, range policy updates={child.policy.updates}")
 
-    comparison = compare(children, third, e0=e0, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
+    comparison = compare(children, third, base=base, runner=runner, proposer=proposer, pool=pool, cfg=cfg,
                          workdir=workdir / "third", log=log) if third else None
     return ChildResult(n_shared, collected, used, children, collection, comparison)

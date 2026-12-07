@@ -36,7 +36,7 @@ def main() -> None:
     p = sub.add_parser("prepare")
     p.add_argument("--name", default="proxy")
     p.add_argument("--version", default=None, help="library version to confirm (default: the installed one)")
-    p.add_argument("--against", default=None, help="reference version (default: the first version, E_0)")
+    p.add_argument("--against", default=None, help="reference version (default: the first version, v0000)")
     p.add_argument("--episodes", nargs="*", default=None, help="extra routes to run as regression routes")
     p.add_argument("--gpus", nargs="+", type=int, default=[0])
     b = sub.add_parser("baseline", help="one library version on chosen routes (e.g. v0000 before any repair)")
@@ -49,6 +49,7 @@ def main() -> None:
     b.add_argument("--model", default=None, help="System 2 model override")
     b.add_argument("--effort", default=None, help="System 2 effort override")
     b.add_argument("--label", default="baseline")
+    b.add_argument("--config", default=None, help="harness config to start from (default: relay.paths.HARNESS_CONFIG)")
     l = sub.add_parser("launch")
     l.add_argument("--job", required=True)
     l.add_argument("--yes", action="store_true")
@@ -76,7 +77,8 @@ def main() -> None:
         system2 = {k: v for k, v in (("backend", args.backend), ("model_id", args.model),
                                      ("claude_effort", args.effort)) if v}
         runner = CarlaRunner(gpus=tuple(args.gpus), instances_per_gpu=args.instances_per_gpu,
-                             base_port=args.base_port, tm_base=args.base_port + 200, system2=system2)
+                             base_port=args.base_port, tm_base=args.base_port + 200, system2=system2,
+                             config=Path(args.config) if args.config else None)
         job = runner.prepare(Path(args.library), args.episodes, args.label)
         print(f"prepared {job.run_dir}\nlaunch: python tools/confirm_carla.py launch --job {job.run_dir / 'relay_job.json'} --yes")
     elif args.cmd == "launch":

@@ -1,4 +1,4 @@
-"""The ported System 0 against commands logged by the production controller (E_0 run)."""
+"""The ported System 0 against commands logged by the production controller (E0000 run)."""
 import glob
 import json
 import math
@@ -7,12 +7,12 @@ import os
 import numpy as np
 import pytest
 
-from relay.paths import E0_RUN
+from relay.paths import EVAL_RUN
 from relay.sim.system0 import System0, heading_error
 
-EPISODE = "Base_BadParking_0004"          # contains creep, creep_back, brake and wait holds
+EPISODE = "Base_CustomObstacles_0024"     # E0000: contains creep, creep_back, brake and wait holds
 STRAIGHT = ("brake", "wait", "creep", "creep_back")     # no wheel-angle feed-forward (it is not logged)
-pytestmark = pytest.mark.skipif(not (E0_RUN / "episodes" / EPISODE).exists(), reason="E_0 run not available")
+pytestmark = pytest.mark.skipif(not (EVAL_RUN / "episodes" / EPISODE).exists(), reason="E0000 run not available")
 
 
 def _aim_for(angle: float, speed: float, s0: System0) -> np.ndarray:
@@ -30,10 +30,11 @@ def test_heading_error_is_normalized_to_a_quarter_turn():
 
 
 def test_reproduces_the_logged_commands():
-    pred = glob.glob(str(E0_RUN / "episodes" / EPISODE / "scenarios" / "*" / "predictions"))[0]
+    from relay.sim.layout import Episode
+
     s0, prev, checked = System0(70.0), None, {}
-    for name in sorted(os.listdir(pred)):
-        frame = json.load(open(os.path.join(pred, name)))
+    for frame in Episode(EVAL_RUN, EPISODE).predictions():
+        name = frame["frame_index"]
         ctrl, source = frame["control"], frame["selected_source"]
         if ctrl.get("control_mode") != "vehicle_pid_sparsedrivev2" or ctrl.get("target_speed") is None:
             s0.reset()
@@ -62,4 +63,4 @@ def test_reproduces_the_logged_commands():
         assert out.brake == pytest.approx(ctrl["brake"], abs=1e-6), (name, source)
         assert abs(out.steer) == pytest.approx(abs(ctrl["steer"]), abs=1e-6), (name, source)
         checked[primitive] = checked.get(primitive, 0) + 1
-    assert all(checked.get(p, 0) > 50 for p in STRAIGHT), checked
+    assert all(checked.get(p, 0) > 30 for p in STRAIGHT), checked      # E0000 0024: brake 150, creep 37, wait 40, creep_back 40

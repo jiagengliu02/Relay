@@ -1,15 +1,16 @@
-"""Scenes rebuilt from the E_0 logs (needs the run, the CARLA Python module and the Town13 map)."""
+"""Scenes rebuilt from the evaluation logs (needs the E0000 run, the CARLA Python module and the Town13 map)."""
 import pytest
 
 from relay.library import load_library
-from relay.paths import ARTIFACTS, CARLA_ROOT, E0_RUN, LIBRARY_ROOT
+from relay.paths import ARTIFACTS, CARLA_ROOT, EVAL_RUN, LIBRARY_ROOT
+from relay.sim.layout import episodes
 
 pytest.importorskip("carla")
-EPISODE, FRAME = "Base_CustomObstacles_0021", 608        # Route 21: construction in a two-way road
+EPISODE, FRAME = "Base_CustomObstacles_0020", 321        # E0000: arrow-board trailer in a two-way road, lane_bypass_left commit
 pytestmark = pytest.mark.skipif(
-    not (E0_RUN / "episodes" / EPISODE).exists()
+    EPISODE not in {e.name for e in episodes(EVAL_RUN)}
     or not (CARLA_ROOT / "CarlaUE4/Content/Carla/Maps/Town13/OpenDrive/Town13.xodr").exists(),
-    reason="E_0 run or Town13 map not available")
+    reason="E0000 run or Town13 map not available")
 
 
 @pytest.fixture(scope="module")
@@ -18,7 +19,7 @@ def world():
     return logged_world(EPISODE, FRAME)
 
 
-def test_lanes_and_obstruction_of_route_21(world):
+def test_lanes_and_obstruction_of_the_work_zone(world):
     sc = world.perceived(0.0)
     assert sc.route_lane.width_m == pytest.approx(2.75) and abs(sc.route_lane.center.project((0, 0))[1]) < 0.5
     assert sc.left is not None and sc.left.flow == "opposing" and sc.left.drivable
@@ -43,5 +44,6 @@ def test_proxy_rollout_on_the_logged_scene(world):
     lib = load_library(LIBRARY_ROOT / "v0000")
     ep = run(lib["lane_bypass"], world.perceived, dict(side="left"), truth=world.truth,
              vehicle=Vehicle.load(ARTIFACTS / "proxy"), speed=world.base.ego.speed_mps)
-    assert ep.outcome in ("success", "stall", "collision", "off_road")
-    assert ep.outcome == "success" and ep.ticks[-1].y > 40.0, (ep.status, ep.reason)
+    # In CARLA this commit ended in a sideswipe of the trailer (diagnosis E0000/0020/e1); the proxy only has to
+    # stage it: a rollout that runs and ends in one of the known outcomes.
+    assert ep.outcome in ("success", "stall", "collision", "off_road") and len(ep.ticks) > 1, (ep.status, ep.reason)

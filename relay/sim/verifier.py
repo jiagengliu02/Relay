@@ -1,19 +1,19 @@
 """The onboard verifier in the proxy: which plans the vehicle would accept, and which arguments it picks.
 
 On the vehicle every primitive plan passes the PDMS verifier before System 0
-tracks it, and with the temporal tree search of E_0 the verifier is also what
+tracks it, and with the harness's temporal tree search the verifier is also what
 picks a primitive's arguments: it scores a grid of profiles over the
 primitive's ranges and keeps the best one that passes
 (:mod:`relay.library.search`).  A primitive with no passing profile is not
 offered to System 2; a plan that fails is not executed, and routing falls back.
 
 This module puts that layer into the proxy.  It does not re-implement the
-verifier: it builds AgenticDriving's own ``PDMSVerifier`` from the E_0 source
-snapshot with the ``verifier:`` section of the E_0 config, and feeds it the
+verifier: it builds AgenticDriving's own ``PDMSVerifier`` from the AgenticDriving
+tree with the ``verifier:`` section of the evaluation's harness config, and feeds it the
 inputs it gets on the vehicle:
 
 * ``info``: ego pose, rotation, speed and box in CARLA world coordinates, and
-  the agents the vehicle perceived (``privileged_agents``; in the 0923 run these
+  the agents the vehicle perceived (``privileged_agents``; in the evaluation these
   are the sensor-based ``final_agents``, which is also what the proxy scene is
   built from);
 * the HD-map lane-tier probe (DAC and LK), here a port of
@@ -40,11 +40,11 @@ from relay.library.execute import unroll
 from relay.library.scene import Scene
 from relay.library.search import TREE_BUDGET, grid, pick
 from relay.library.spec import Primitive
-from relay.paths import E0_CONFIG, use_e0_source
+from relay.paths import HARNESS_CONFIG, use_harness_source
 
 OUTPUT_NUM_POSES = 6             # SparseDriveV2 plan length (3 s at 0.5 s); the harness pads recovery plans to 16
 ALLOWED_OUT_DISTANCE_M = 0.5     # OutsideRouteLanesTest.ALLOWED_OUT_DISTANCE, as in build_lane_tier_probe
-EP_PACE_MPS = 5.0                # ep_expected_speed_mps default (the E_0 config does not set it)
+EP_PACE_MPS = 5.0                # ep_expected_speed_mps default (the harness config does not set it)
 EGO_HEIGHT_M = 1.5
 KIND_TO_TYPE = {"vehicle": "vehicle", "pedestrian": "pedestrian", "static": "static"}
 
@@ -53,11 +53,11 @@ _ids = itertools.count(1)
 
 # --------------------------------------------------------------------------- configuration
 @lru_cache(maxsize=1)
-def e0_settings() -> Tuple[Dict[str, Any], bool]:
-    """``(verifier section, recovery.hd_map_endpoint_only)`` of the E_0 config."""
+def harness_settings() -> Tuple[Dict[str, Any], bool]:
+    """``(verifier section, recovery.hd_map_endpoint_only)`` of the evaluation's harness config."""
     import yaml
 
-    cfg = yaml.safe_load(open(E0_CONFIG))
+    cfg = yaml.safe_load(open(HARNESS_CONFIG))
     recovery = ((cfg.get("agenticdriving") or {}).get("recovery") or {})
     verifier = dict(cfg.get("verifier") or {})
     verifier["debug"] = False                    # no per-step debug files from proxy rollouts
@@ -248,19 +248,19 @@ class Check:
 
 
 class OnboardVerifier:
-    """AgenticDriving's PDMS verifier as configured for E_0."""
+    """AgenticDriving's PDMS verifier as configured for the evaluation."""
 
     def __init__(self) -> None:
-        use_e0_source()
+        use_harness_source()
         from agenticdriving.verifiers import create_verifier
         from agenticdriving.verifiers.ego_progress import EgoProgressReference
 
-        cfg, self.endpoint_only = e0_settings()
+        cfg, self.endpoint_only = harness_settings()
         self.threshold = float(cfg.get("threshold", 0.43))
         self._ep = EgoProgressReference
         self.v = create_verifier(SimpleNamespace(), plan_dt_sec=0.5, verifier_cfg=cfg)
         if self.v is None:
-            raise RuntimeError("the E_0 config has no verifier")
+            raise RuntimeError("the harness config has no verifier")
 
     def check(self, traj: np.ndarray, ctx: Context) -> Check:
         self.v._lane_tier_probe = ctx.probe
@@ -360,10 +360,10 @@ def frame_of(case, world) -> Tuple[Frame, Callable]:
 @lru_cache(maxsize=64)
 def _rotation(episode: str, frame: int) -> Tuple[float, float]:
     import json
-    from relay.paths import E0_RUN
-    from relay.sim.scenes import _scenario_dir
+    from relay.paths import EVAL_RUN
+    from relay.sim.layout import Episode
 
-    with open(_scenario_dir(E0_RUN / "episodes" / episode) / "perception_telemetry.jsonl") as fh:
+    with open(Episode(EVAL_RUN, episode).perception) as fh:
         for line in fh:
             r = json.loads(line)
             if r.get("consumed_frame_index") == frame:

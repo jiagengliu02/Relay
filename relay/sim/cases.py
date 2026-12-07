@@ -7,9 +7,12 @@ library out on a case answers "what would this library do at that moment";
 a case whose rollout ends in a collision, off the road or in a timeout is a
 failure for the investigation loop.
 
-The cases of E_0 come from ``artifacts/e0/failures.jsonl`` (the maneuvers of
-the 30 failed routes of the formal 0923 run).  The primitive names of that run
-map onto the rewritten library through :func:`library_name`.
+The cases come from the CARLA evaluation being improved (``relay.paths.EVAL_RUN``,
+id ``EVAL_ID``): every maneuver the harness committed there with a primitive the
+library defines (:func:`eval_cases`).  Harness primitive names map onto the library
+through :func:`library_name`.  When a ``relay.diagnose`` output is given, a case
+whose commit is the one a diagnosed failure event belongs to carries that event's
+cluster in ``category``.
 """
 from __future__ import annotations
 
@@ -19,16 +22,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from relay.paths import ARTIFACTS, E0_RUN
+from relay.paths import ARTIFACTS, EVAL_ID, EVAL_RUN
 
-E0_SOURCE = "e0-0923"
+FRAME_HZ = 20                    # evaluator ticks per simulated second (frame index = sim time * 20)
 _SIDED = {"lane_bypass": "lane_bypass", "lane": "lane_change", "swerve": "swerve", "back": "back",
           "back_bypass": "back_bypass"}
 _PLAIN = ("creep", "creep_back", "three_point")
 
 
 def library_name(old: str) -> Tuple[Optional[str], Dict[str, Any]]:
-    """E_0 primitive name -> (library primitive, categorical arguments); ``(None, {})`` if there is none."""
+    """Harness primitive name -> (library primitive, categorical arguments); ``(None, {})`` if there is none."""
     for side in ("left", "right"):
         if old.endswith("_" + side):
             return _SIDED.get(old[: -len(side) - 1]), {"side": side}
@@ -41,8 +44,8 @@ class Case:
     frame: int                                   # commit frame of the maneuver
     primitive: str                               # library primitive
     values: Mapping[str, Any] = field(default_factory=dict)   # categorical arguments fixed by the log
-    source: str = E0_SOURCE
-    category: str = ""                           # how the logged route ended (for reports only)
+    source: str = EVAL_ID
+    category: str = ""                           # diagnosed cluster of this commit, else how the route ended
 
     @property
     def id(self) -> str:
@@ -61,17 +64,39 @@ class Case:
         return hash(self.id)
 
 
-def e0_cases(path: Optional[Path] = None) -> List[Case]:
-    """Every maneuver of the failed E_0 routes that the library has a primitive for."""
-    path = Path(path or ARTIFACTS / "e0" / "failures.jsonl")
-    out: List[Case] = []
-    for line in open(path):
+def _diagnosed_commits(diagnosis: Optional[Path]) -> Dict[str, List[Tuple[float, str]]]:
+    """episode -> [(commit sim time, cluster id)] of the diagnosed failure events."""
+    out: Dict[str, List[Tuple[float, str]]] = {}
+    if diagnosis is None or not (Path(diagnosis) / "failures.jsonl").exists():
+        return out
+    for line in open(Path(diagnosis) / "failures.jsonl"):
         f = json.loads(line)
-        for seg in f["segments"]:
-            name, values = library_name(seg["primitive"])
-            if name is not None:
-                out.append(Case(f["episode"], int(seg["commit_frame"]), name, values, E0_SOURCE,
-                                f.get("category", "")))
+        t = (f.get("event") or {}).get("commit_t")
+        if t is not None:
+            out.setdefault(f["episode"], []).append((float(t), f.get("cluster") or f.get("symptom") or "failure"))
+    return out
+
+
+def eval_cases(run: Path = EVAL_RUN, source: str = EVAL_ID, diagnosis: Optional[Path] = None,
+               episodes: Optional[List[str]] = None) -> List[Case]:
+    """Every maneuver committed in the evaluation with a primitive the library defines."""
+    from relay.diagnose.evidence import episode_ids, episode_name, log_path, scan_log
+    from relay.sim.outcomes import load_outcomes
+
+    run = Path(run)
+    route = {o.route_id: o.category for o in load_outcomes(run)}
+    diagnosed = _diagnosed_commits(diagnosis)
+    out: List[Case] = []
+    for eid in episodes or episode_ids(run):
+        if eid not in route:
+            continue                                   # scored file without a record (never started)
+        name = episode_name(run, eid)
+        for c in scan_log(log_path(run, eid))["commits"]:
+            prim, values = library_name(c["primitive"])
+            if prim is None:
+                continue
+            cluster = next((k for t, k in diagnosed.get(name, []) if abs(t - c["t"]) <= 0.5), "")
+            out.append(Case(name, int(round(c["t"] * FRAME_HZ)), prim, values, source, cluster or route[eid]))
     return out
 
 
@@ -98,15 +123,15 @@ def world_of(case: Case):
         from relay.sim import synthetic
 
         return synthetic.world(case)
-    if case.source != E0_SOURCE:
-        raise ValueError(f"no scene source for {case.source!r}")
-    cache = ARTIFACTS / "cache" / "worlds" / f"{case.episode}@{case.frame}.pkl"
+    if case.source != EVAL_ID:
+        raise ValueError(f"no scene source for {case.source!r} (the evaluation in use is {EVAL_ID}: {EVAL_RUN})")
+    cache = ARTIFACTS / "cache" / "worlds" / case.source / f"{case.episode}@{case.frame}.pkl"
     if cache.exists():
         with open(cache, "rb") as fh:
             return pickle.load(fh)
     from relay.sim.scenes import logged_world
 
-    world = logged_world(case.episode, case.frame, run=E0_RUN)
+    world = logged_world(case.episode, case.frame, run=EVAL_RUN)
     cache.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache.with_suffix(f".{id(world):x}.tmp")
     with open(tmp, "wb") as fh:

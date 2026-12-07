@@ -8,7 +8,7 @@ Evolution-time code for DriveRSI. It repairs the recovery-primitive library used
 
 At inference time, System 2 picks a recovery maneuver (creep, lane_bypass, …) from a **primitive library**, and System 0 executes it. Between runs, Relay improves that library:
 
-1. **Find failures.** Replay past failure scenes with the current library. The scenes come from the formal 0923 run.
+1. **Evaluate and find failures.** Evaluate the current library in CARLA (`relay.paths.EVAL_RUN`, default E0000: v0000 on the hard-10 batch), then diagnose each episode: scene → what should have been done → failure events (attributed to library / bridge / harness) → clusters.
 2. **Investigate.** For each failure, the coding model proposes changes. Each change comes with a testable prediction. A ranker orders the candidates, and at most B are tried per failure.
 3. **Rehearse.** The change is applied to a scratch copy of the library and its argument ranges are re-fitted. The current and changed libraries are then compared on the same seeds.
 4. **Install.** The scratch copy becomes the next library version only if the prediction holds, the target improves, other scenes do not get worse and cost does not rise.
@@ -40,8 +40,9 @@ Relay/
 │   │   ├── store.py          library versions: scratch, install, revert
 │   │   └── bridge.py         inference side: replaces AgenticDriving's plan-generation function
 │   ├── sim/                "what would this library do in this scene"
-│   │   ├── trace.py  segments.py         read 0923 logs; was the plan wrong or did tracking fail
-│   │   ├── vehicle.py  calibrate.py  validate.py   vehicle model, fitted to CARLA logs, checked on Route 21
+│   │   ├── layout.py  outcomes.py         run directory layout (legacy / v2); route outcomes
+│   │   ├── trace.py  segments.py         read evaluation logs; was the plan wrong or did tracking fail
+│   │   ├── vehicle.py  calibrate.py      vehicle model, fitted to the evaluation's CARLA logs (completed routes fit, failed routes test)
 │   │   ├── system0.py                    port of the System 0 controller
 │   │   ├── scenes.py  cases.py  synthetic.py       rebuild scenes; a case = one replayable maneuver
 │   │   ├── proxy_env.py                  one closed-loop rollout (plan → control → vehicle → guards)
@@ -59,7 +60,6 @@ Relay/
 │   ├── repairer/           repairer = plays + ranker + range policy; refit
 │   ├── loop/               round.py one round; investigate.py one failure
 │   ├── eval/               restored comparison, child experiment, baselines
-│   └── e0/                 index the 0923 run's results and failures
 ├── tools/                  command-line entry points
 │   ├── evolve.py  evaluate.py  confirm_carla.py
 │   └── plot_library.py  replay_failures.py
@@ -71,12 +71,14 @@ Relay/
 
 ```bash
 # tests
-/data/jiageng/envs/lead/bin/python -m pytest -q tests -p no:cacheprovider
+/data/jiageng/envs/fail2drive/bin/python -m pytest -q tests -p no:cacheprovider
 
-# one-time setup: index 0923 failures, calibrate and validate the vehicle model
-python -m relay.e0.index
+# data source: one CARLA evaluation run (relay/paths.py: EVAL_RUN / EVAL_ID / HARNESS_CONFIG; override with
+# RELAY_EVAL_RUN / RELAY_EVAL_ID). One-time setup: calibrate the proxy vehicle on its logs
 python -m relay.sim.calibrate
-python -m relay.sim.validate
+
+# diagnose the evaluation (step 2: failures and clusters)
+python tools/diagnose.py --run artifacts/carla/<run> --eval-id E0000 --library v0000
 
 # evolve (outputs in artifacts/runs/<name>/: library versions, ledger, repairers)
 python tools/evolve.py --name demo --rounds 2 --proposer grid
@@ -93,7 +95,9 @@ python tools/confirm_carla.py prepare --name demo
 
 ## Status
 
-- **Working:** the full evolution and evaluation chains. They ran for 2 rounds in the proxy, on real 0923 failure scenes, using the fixed change menu.
+- **Working:** CARLA evaluation E0000 of v0000 (10 hard episodes, SparseDriveV2 + Opus 5.5 medium); Opus diagnosis and clustering of E0000; proxy calibration on E0000; all tests pass (one known xfail: proxy TTC differs from the harness at 0024 frame 225).
+- **Not yet run:** evolution rounds on the E0000 cases; CARLA confirmation of v0001.
+- **Known issue:** the harness executes library plans open-loop, so primitive guards and interrupt edges are never re-evaluated in CARLA while the proxy does re-evaluate them; proxy rehearsal is optimistic.
 - **Not yet run:** real coding-model calls and any CARLA run. The bridge has only been checked on hand-built inputs.
 - **Known issues:**
   - Most installed repairs only narrow argument ranges.

@@ -8,7 +8,7 @@ Two sources are combined:
 * objects come from the perception telemetry of the logged run (5 Hz): what the
   vehicle detected, with tracked velocity.
 
-What this is not: ground truth.  The E_0 run recorded no simulator state, so
+What this is not: ground truth.  The evaluation run recorded no simulator state, so
 an object the perception missed is missing here too, roadside geometry (fences,
 kerbs) is absent, and the logged traffic does not react to a different ego
 motion.  A candidate that looks good here still has to pass paired rehearsal
@@ -31,8 +31,9 @@ import numpy as np
 
 from relay.library.geometry import Polyline
 from relay.library.scene import Ego, Lane, Limits, Obj, Scene
-from relay.paths import CARLA_ROOT, E0_RUN
-from relay.sim.trace import _scenario_dir, world_to_local
+from relay.paths import CARLA_ROOT, EVAL_RUN
+from relay.sim.layout import Episode
+from relay.sim.trace import _scenario_dir, world_to_local  # noqa: F401  (_scenario_dir re-exported)
 
 TELEMETRY_HZ = 5.0
 FRAME_DT = 0.05
@@ -122,9 +123,9 @@ class Detections:
 
 
 @lru_cache(maxsize=8)
-def telemetry(episode: str, run: Path = E0_RUN) -> Tuple[Detections, ...]:
+def telemetry(episode: str, run: Path = EVAL_RUN) -> Tuple[Detections, ...]:
     out = []
-    with open(_scenario_dir(Path(run) / "episodes" / episode) / "perception_telemetry.jsonl") as fh:
+    with open(Episode(Path(run), episode).perception) as fh:
         for line in fh:
             r = json.loads(line)
             try:
@@ -158,10 +159,9 @@ def _objects(det: Detections, origin: Sequence[float], dt: float = 0.0) -> Tuple
     return tuple(out)
 
 
-def logged_speed(episode: str, frame: int, run: Path = E0_RUN) -> float:
+def logged_speed(episode: str, frame: int, run: Path = EVAL_RUN) -> float:
     """Ego speed (m/s, unsigned) logged at ``frame``."""
-    file = _scenario_dir(Path(run) / "episodes" / episode) / "predictions" / f"{int(frame):05d}.json"
-    return float(json.loads(file.read_text())["control"]["ego_velo"])
+    return float(Episode(Path(run), episode).prediction(frame)["control"]["ego_velo"])
 
 
 # --------------------------------------------------------------------------- scenes
@@ -219,7 +219,7 @@ def logged_scene(episode: str, frame: int, **kwargs) -> Scene:
 
 
 def logged_world(episode: str, frame: int, *, speed: Optional[float] = None, limits: Optional[Limits] = None,
-                 horizon_s: float = 40.0, run: Path = E0_RUN, town: str = "Town13") -> LoggedWorld:
+                 horizon_s: float = 40.0, run: Path = EVAL_RUN, town: str = "Town13") -> LoggedWorld:
     """Rebuild the world around ``frame`` in the ego frame the vehicle had at that frame.
 
     Replaying the detections logged after the commit as they are would replay

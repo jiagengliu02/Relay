@@ -2,7 +2,7 @@
 
 Where the harness asks for a recovery plan, and what the bridge answers
 ------------------------------------------------------------------------
-In the E_0 configuration (``temporal_tree_search``) a primitive's arguments are
+In the evaluated harness configuration (``temporal_tree_search``) a primitive's arguments are
 not chosen by System 2.  For every candidate primitive the orchestrator
 
 1. builds a grid of argument profiles from the primitive's action spec
@@ -39,7 +39,8 @@ harness's own code.
 directory of its own.  Starting the evaluator with that directory on
 ``PYTHONPATH`` and ``RELAY_LIBRARY`` set swaps the functions in when the
 harness modules are imported; without the variable nothing changes.  Every plan
-the library makes is appended to ``$RELAY_TRACE_DIR/primitives.jsonl``
+the library makes is appended to ``$RELAY_TRACE_DIR/primitives.jsonl``, or by
+default to ``$AGENTICDRIVING_RUN_DIR/trace/primitives.jsonl`` (one per episode)
 (arguments, transitions, status), the per-invocation part of a failure trace.
 
 Limits: the plan is made once per commit.  The harness holds a committed plan;
@@ -389,7 +390,14 @@ def install(library_dir: Optional[str] = None, trace_dir: Optional[str] = None) 
     library_dir = library_dir or os.environ.get("RELAY_LIBRARY")
     if not library_dir:
         return None
-    bridge = Bridge(load_library(Path(library_dir)), trace_dir or os.environ.get("RELAY_TRACE_DIR"))
+    # Explicit RELAY_TRACE_DIR wins (tests, ad-hoc runs). Otherwise trace into
+    # the episode's own directory: the launcher exports AGENTICDRIVING_RUN_DIR
+    # per episode, so each episode gets episodes/<name>/trace/primitives.jsonl
+    # instead of one run-wide file no row of which says which episode it is.
+    episode_dir = os.environ.get("AGENTICDRIVING_RUN_DIR")
+    trace_dir = (trace_dir or os.environ.get("RELAY_TRACE_DIR")
+                 or (str(Path(episode_dir) / "trace") if episode_dir else None))
+    bridge = Bridge(load_library(Path(library_dir)), trace_dir)
     for name in TARGETS:
         if name in sys.modules:
             patch_module(sys.modules[name], bridge)
@@ -442,8 +450,14 @@ def write_overlay(directory: Path) -> Dict[str, str]:
         'Inactive unless RELAY_LIBRARY names a library directory."""\n'
         "import os\n"
         "import sys\n\n"
+        f"sys.path.insert(0, {str(RELAY_ROOT)!r})\n"
+        "# Planner and perception workers inherit this overlay too: never let it break their start-up.\n"
+        "try:\n"
+        "    from relay.harness import claude_cli\n\n"
+        "    claude_cli.install()        # adds System 2 backend 'claude_cli'; other backends untouched\n"
+        "except Exception as exc:  # noqa: BLE001\n"
+        '    sys.stderr.write(f"[relay overlay] claude_cli backend not installed: {exc!r}\\n")\n'
         'if os.environ.get("RELAY_LIBRARY"):\n'
-        f"    sys.path.insert(0, {str(RELAY_ROOT)!r})\n"
         "    from relay.library import bridge\n\n"
         "    bridge.install()\n")
     return {"PYTHONPATH": str(directory)}
