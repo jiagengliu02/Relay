@@ -9,7 +9,15 @@ Each 0.05 s tick repeats what happens on the vehicle while a primitive is held:
    running step short or change the path through the graph (a new plan).
 
 The rollout ends when the primitive exits or aborts, when the ego box touches
-an object, or when the ego leaves the lanes of the scene.  An object the ego
+an object, or when the ego leaves the lanes of the scene.  Only contacts the ego is at fault for end a rollout (the rule nuPlan scores
+with): the logged traffic is replayed and does not react, so a vehicle that
+followed the logged ego drives into an ego that stops earlier.  A contact with
+a moving agent while the ego is (nearly) stopped inside its route lane, or one that
+comes from behind while the ego is not reversing, is recorded in ``not_at_fault``
+and the rollout goes on.  A stopped ego that sticks out of its lane and is hit from
+the front is at fault: it stands in that agent's way.  Scripted (synthetic) scenes switch this off with
+``at_fault_only=False``: there the agents' motion is the test's specification,
+not a replay of a different ego.  An object the ego
 box already overlaps at the start (a recovery chosen after a bump, or a
 detection box that is too large) is reported as ``start_contact`` and only
 counts as a collision once the ego has come clear of it and touches it again.
@@ -43,6 +51,8 @@ HORIZON_ROWS = 6                 # plan rows System 0 is shown (3 s), as in the 
 OFF_ROAD_TICKS = 2               # consecutive ticks off the lanes before the rollout ends
 OFF_ROAD_MARGIN_M = 0.3          # how far past a lane edge the ego centre may be
 OUTCOMES = ("success", "stall", "collision", "off_road")
+STOPPED_MPS = 0.3                # an ego slower than this is not at fault for a moving agent's contact
+MOVING_MPS = 0.5                 # an agent faster than this is moving
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,7 @@ class Episode:
     start_contact: Tuple[str, ...] = ()   # objects the ego box already overlapped at the start
     args: Dict[str, Any] = field(default_factory=dict)
     onboard: Dict[str, Any] = field(default_factory=dict)   # what the onboard verifier said (runner)
+    not_at_fault: Tuple[str, ...] = ()    # moving agents that touched a stopped ego or hit it from behind
 
     @property
     def duration(self) -> float:
@@ -145,6 +156,28 @@ def _touching(scene: Scene, pose: Tuple[float, float, float]) -> List[str]:
     return out
 
 
+OUT_OF_LANE_M = 0.1        # how far the stopped ego's side may stick out of its lane and still be not at fault
+
+
+def _at_fault(scene: Scene, pose: Tuple[float, float, float], v: float, oid: str) -> bool:
+    """Whether the ego is at fault for touching ``oid`` (nuPlan's rule: not when stopped, not when rear-ended)."""
+    obj = next((o for o in scene.objects if o.id == oid), None)
+    if obj is None or obj.kind == "static" or obj.speed < MOVING_MPS:
+        return True
+    along = (obj.x - pose[0]) * math.sin(pose[2]) + (obj.y - pose[1]) * math.cos(pose[2])
+    if abs(v) < STOPPED_MPS:
+        # a stopped ego is not at fault -- unless it stands out of its route lane and the agent
+        # comes at it from the front: then it is parked in that agent's way (CARLA's traffic
+        # drives into it, and the leaderboard counts the collision)
+        lane = scene.route_lane
+        if lane is None or along <= 0.0:
+            return False
+        _, d = lane.center.project(np.array(pose[:2]))
+        return abs(d) + 0.5 * scene.ego.limits.width_m > 0.5 * lane.width_m + OUT_OF_LANE_M
+    behind = along < -0.25 * scene.ego.limits.length_m
+    return not (behind and v >= 0.0)
+
+
 def _on_lanes(scene: Scene, pose: Tuple[float, float, float]) -> bool:
     lanes = [lane for lane in (scene.route_lane, scene.left, scene.right) if lane is not None and lane.drivable]
     return any(lane.contains(pose[:2], OFF_ROAD_MARGIN_M) for lane in lanes)
@@ -154,7 +187,7 @@ def run(primitive: Primitive, world: WorldFn, values: Optional[Mapping[str, Any]
         vehicle: Vehicle, truth: Optional[WorldFn] = None, system0: Optional[System0] = None,
         ranges: Optional[Mapping[str, Any]] = None, params: Optional[Mapping[str, Any]] = None,
         speed: float = 0.0, start: Tuple[float, float, float] = (0.0, 0.0, 0.0),
-        max_sec: float = 60.0) -> Episode:
+        max_sec: float = 60.0, at_fault_only: bool = True) -> Episode:
     """Run ``primitive`` at ``speed`` until it ends.
 
     The ego starts at the origin of ``world`` unless ``start`` gives another
@@ -173,6 +206,7 @@ def run(primitive: Primitive, world: WorldFn, values: Optional[Mapping[str, Any]
     tracked = _Tracked(ex.plan, pose)
     ticks: List[Tick] = []
     replans, off_road, hit, cut = 0, 0, None, ""
+    not_at_fault: List[str] = []
 
     while not ex.done and ex.t < max_sec:
         ahead = tracked.ahead(ex.t, pose)
@@ -191,7 +225,15 @@ def run(primitive: Primitive, world: WorldFn, values: Optional[Mapping[str, Any]
         real = now if truth is world else truth(ex.t)
         touching = _touching(real, pose)
         exempt &= set(touching)                      # clear of it once: from now on it counts
-        hit = next((o for o in touching if o not in exempt), None)
+        hit = None
+        for o in touching:
+            if o in exempt:
+                continue
+            if not at_fault_only or _at_fault(real, pose, v, o):
+                hit = o
+                break
+            if o not in not_at_fault:
+                not_at_fault.append(o)
         off_road = 0 if _on_lanes(real, pose) else off_road + 1
         if hit is not None:
             cut = f"touched {hit}"
@@ -206,4 +248,5 @@ def run(primitive: Primitive, world: WorldFn, values: Optional[Mapping[str, Any]
         status = ex.status if ex.done else "timeout"
         reason = ex.plan.reason
         outcome = "success" if status == "exit" else "stall"
-    return Episode(outcome, status, reason, ticks, ex.history, replans, hit, start_contact, vars(ex.a).copy())
+    return Episode(outcome, status, reason, ticks, ex.history, replans, hit, start_contact, vars(ex.a).copy(),
+                   not_at_fault=tuple(not_at_fault))

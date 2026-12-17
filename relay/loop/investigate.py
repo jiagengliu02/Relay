@@ -39,6 +39,7 @@ from relay.structure.cluster import FailureCase
 from relay.structure.probe import Probe
 from relay.structure.proposer import Request
 from relay.structure.ranker import choose
+from relay.structure.situation import describe
 
 
 @dataclass
@@ -87,7 +88,7 @@ def investigate(ctx: Context, repairer: Repairer, fc: FailureCase, t: int,
         asked += 1
         out.proposals += 1
         request = Request(failure, probe, work or base_dir, base, x, findings, tuple(excluded), cfg.candidates,
-                          repairer.brief(failure, ctx.ledger))
+                          repairer.brief(failure, ctx.ledger), describe(case))
         proposal = ctx.proposer.propose(request)
         x = x.plus(*probe.take_queries())
         known = {edits.to_json(c) for c, _ in pool} | {edits.to_json(c) for c in tried}
@@ -132,7 +133,14 @@ def investigate(ctx: Context, repairer: Repairer, fc: FailureCase, t: int,
         env = RangeEnv(runner, scratch, prim, lib.range_of(prim.name), [run_case],
                        regression if run_case.primitive == case.primitive else [], cfg.range)
         refined = repairer.refine(env, seed=rng.randrange(1 << 30))
-        if refined.collapsed:
+        collapse_note = ""
+        if refined.collapsed and cand.operation != "range":
+            # A structural change is still judged on its own: no refined range qualified, so it is
+            # rehearsed under the ranges it inherited, and its prediction is tested as usual.
+            collapse_note = (f"range refinement collapsed (best target success "
+                             f"{max(e.target.success for e in refined.visited):.2f}); rehearsed at the inherited ranges")
+            refined = replace(refined, box={})
+        if refined.collapsed and cand.operation == "range":
             y = Outcome("range_collapse", rollouts=runner.rollouts - before,
                         note=f"no range reached target success {cfg.range.tau_S:g} with W >= {cfg.range.w_min:g}",
                         metrics={"best_S_tgt": max(e.target.success for e in refined.visited)})
@@ -157,11 +165,12 @@ def investigate(ctx: Context, repairer: Repairer, fc: FailureCase, t: int,
                 if cand.operation == "new":
                     ctx.set_route(case, cand.primitive)
                 y = Outcome("installed", verdict.prediction_held, ranges=box, metrics=verdict.metrics,
-                            rollouts=runner.rollouts - before, version=version)
+                            rollouts=runner.rollouts - before, version=version, note=collapse_note)
                 out.installed = version
             else:
                 y = Outcome(verdict.kind, verdict.prediction_held, partial=partial, ranges=box,
-                            metrics=verdict.metrics, rollouts=runner.rollouts - before, note=verdict.note)
+                            metrics=verdict.metrics, rollouts=runner.rollouts - before,
+                            note="; ".join(n for n in (collapse_note, verdict.note) if n))
                 if partial:
                     if work is not None:
                         store.discard(work)

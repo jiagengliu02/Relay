@@ -57,6 +57,16 @@ class TownMap:
         if start is None:
             return {"route": None, "left": None, "right": None}
         aligned = math.cos(math.radians(start.transform.rotation.yaw) - yaw) >= 0.0
+        if not aligned:
+            # The ego stands (partly) in an opposing lane, e.g. half-way through a bypass: its route
+            # lane is the nearest lane that runs its way, not the one under its reference point.
+            here = carla.Location(x=x, y=y, z=float(z))
+            same = [wp for wp in (start.get_left_lane(), start.get_right_lane())
+                    if wp is not None and wp.lane_type == carla.LaneType.Driving
+                    and math.cos(math.radians(wp.transform.rotation.yaw) - yaw) >= 0.0]
+            if same:
+                start = min(same, key=lambda wp: wp.transform.location.distance(here))
+                aligned = True
 
         def walk(forward: bool, length: float) -> list:
             out, wp = [], start

@@ -49,6 +49,8 @@ def main() -> None:
     b.add_argument("--model", default=None, help="System 2 model override")
     b.add_argument("--effort", default=None, help="System 2 effort override")
     b.add_argument("--label", default="baseline")
+    b.add_argument("--set", nargs="*", default=[], metavar="PATH=VALUE",
+                   help="config overrides by dotted path, e.g. agenticdriving.stop_sign.timeout_sec=30")
     l = sub.add_parser("launch")
     l.add_argument("--job", required=True)
     l.add_argument("--yes", action="store_true")
@@ -75,8 +77,12 @@ def main() -> None:
     elif args.cmd == "baseline":
         system2 = {k: v for k, v in (("backend", args.backend), ("model_id", args.model),
                                      ("claude_effort", args.effort)) if v}
+        import yaml
+
+        overrides = {k: yaml.safe_load(v) for k, v in (item.split("=", 1) for item in args.set)}
         runner = CarlaRunner(gpus=tuple(args.gpus), instances_per_gpu=args.instances_per_gpu,
-                             base_port=args.base_port, tm_base=args.base_port + 200, system2=system2)
+                             base_port=args.base_port, tm_base=args.base_port + 200, system2=system2,
+                             overrides=overrides)
         job = runner.prepare(Path(args.library), args.episodes, args.label)
         print(f"prepared {job.run_dir}\nlaunch: python tools/confirm_carla.py launch --job {job.run_dir / 'relay_job.json'} --yes")
     elif args.cmd == "launch":

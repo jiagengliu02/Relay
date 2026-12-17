@@ -72,6 +72,14 @@ def system_prompt() -> str:
         "in simulation against the current library on the failed scene and on scenes the library already "
         "handles, and installed only if it fixes the failure without breaking those.",
 
+        "Two kinds of failure reach you. A COLLISION (or leaving the road): the primitive drove into something, "
+        "and the repair must make it stop doing so. A STUCK failure (symptom `declined/...`): the CARLA route "
+        "ended with the vehicle standing behind a blockage, and this scene is a moment where, by the ground "
+        "truth, the primitive could have got it past; here declining (abort, not applicable, every profile "
+        "rejected by the onboard verifier) is the failure, and the repair must make the primitive go when it "
+        "safely can, without making it go where there is nothing to pass or no gap. The brief says which kind "
+        "you have and what the CARLA log showed at that moment.",
+
         "The tools return ground-truth simulator state (objects the vehicle had not perceived, exact "
         "clearances, the driven pose at every tick). You may use it to understand the failure. The code you "
         "write may not: a guard or a step sees only the rollout state `ro`, the onboard scene `scene`, the "
@@ -304,7 +312,10 @@ class ClaudeProposer:
     def _brief(self, request: Request) -> str:
         f, probe = request.failure, request.probe
         item = probe.trace_item().data
-        parts = [f"# Failure\nprimitive: {f.primitive}\nsymptom: {f.symptom}\ncase: {f.id}",
+        parts = [f"# Failure\nprimitive: {f.primitive}\nsymptom: {f.symptom}\ncase: {f.id}"]
+        if request.situation:
+            parts.append(request.situation)
+        parts += [
                  f"# Trace ({item['label']})\n" + json.dumps(item["summary"], indent=1)
                  + "\nsteps:\n" + json.dumps(item["steps"]["passes"])]
         if f.primitive:

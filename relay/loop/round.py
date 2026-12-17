@@ -34,6 +34,7 @@ class RoundReport:
     clusters: List[Dict[str, Any]] = field(default_factory=list)
     investigations: List[Investigation] = field(default_factory=list)
     resolved_by_earlier_install: List[str] = field(default_factory=list)
+    not_implicated: List[str] = field(default_factory=list)    # proxy failures left alone (targets=implicated)
     rollouts: int = 0
     repairer: str = ""
 
@@ -50,6 +51,19 @@ def run_round(ctx: Context, repairer: Repairer, t: int, *, max_failures: Optiona
     rollouts0 = runner.rollouts
     report = RoundReport(t, store.head)
     failures, _passing = collect(runner, store.path(), [ctx.routed(c) for c in ctx.pool])
+    if ctx.cfg.targets == "implicated":
+        skipped = [f.case.id for f in failures if not f.case.implicated]
+        failures = [f for f in failures if f.case.implicated]
+        report.not_implicated = skipped
+        log(f"[round {t}] {len(skipped)} proxy failures not implicated by a real failure are left alone")
+    if ctx.cfg.target_regex:
+        import re
+
+        keep = re.compile(ctx.cfg.target_regex)
+        outside = [f.case.id for f in failures if not keep.search(f.case.episode)]
+        failures = [f for f in failures if keep.search(f.case.episode)]
+        report.not_implicated += outside
+        log(f"[round {t}] {len(outside)} proxy failures outside --target-regex {ctx.cfg.target_regex!r} are left alone")
     clusters = cluster(failures)
     report.failures = len(failures)
     report.clusters = [{"primitive": c.primitive, "symptom": c.symptom, "size": len(c.members)} for c in clusters]

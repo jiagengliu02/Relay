@@ -113,7 +113,9 @@ def test_outcome_must_agree_with_the_prediction(tmp_path):
     with pytest.raises(ValueError):
         Outcome("installed", prediction_held=False)
     with pytest.raises(LedgerError, match="prediction_held"):
-        ledger.close(tid, Outcome("rejected"))             # the candidate has a prediction
+        ledger.close(tid, Outcome("installed"))            # the candidate has a prediction
+    ledger_b = Ledger(tmp_path / "b.jsonl")                 # unmeasurable prediction: rejected, held unknown
+    ledger_b.close(ledger_b.choose(FAILURE, Evidence(), trial(), round=0), Outcome("rejected"))
     ledger.close(tid, Outcome("range_collapse", rollouts=40))
     with pytest.raises(LedgerError, match="already has an outcome"):
         ledger.close(tid, Outcome("range_collapse"))

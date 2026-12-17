@@ -4,7 +4,11 @@ Success follows the paper-experiment audit (output/paper_experiments/说明.txt)
 status Completed/Perfect and no infraction other than min_speed_infractions /
 outside_route_lanes.  On 0923 + stop512 replacements this gives 170 / 200.
 
-    python -m relay.e0.index            # writes artifacts/e0/{routes,failures}.jsonl, summary.md
+    python -m relay.e0.index            # writes artifacts/e0/{routes,failures,segments}.jsonl, summary.md
+    python -m relay.e0.index --source carla:<run dir name>    # any other run, into artifacts/sources/<source>/
+
+``segments.jsonl`` describes every route (succeeded or not) with its recovery
+segments; it is what :func:`relay.sim.cases.run_cases` reads.
 """
 from __future__ import annotations
 
@@ -139,15 +143,29 @@ def describe_failure(outcome: RouteOutcome, run: Path = E0_RUN) -> Dict[str, obj
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--run", type=Path, default=E0_RUN)
-    ap.add_argument("--out", type=Path, default=ARTIFACTS / "e0")
+    ap.add_argument("--source", default=None, help="case source, e.g. carla:<run dir name> (default: E_0)")
+    ap.add_argument("--run", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+    from relay.sim.cases import E0_SOURCE, index_dir, run_of
+
+    source = args.source or E0_SOURCE
+    args.run = args.run or run_of(source)
+    args.out = args.out or index_dir(source)
     args.out.mkdir(parents=True, exist_ok=True)
 
     outcomes = load_outcomes(args.run)
     with open(args.out / "routes.jsonl", "w") as fh:
         for o in outcomes:
             fh.write(json.dumps(o.__dict__) + "\n")
+    with open(args.out / "segments.jsonl", "w") as fh:
+        for o in outcomes:
+            try:
+                d = describe_failure(o, args.run)
+            except (OSError, ValueError, KeyError, IndexError) as exc:
+                print(f"{o.route_id} skipped: {type(exc).__name__}: {exc}", flush=True)
+                continue
+            fh.write(json.dumps(d) + "\n")
     failures = [o for o in outcomes if not o.success]
     described = []
     with open(args.out / "failures.jsonl", "w") as fh:

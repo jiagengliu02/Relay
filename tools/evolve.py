@@ -35,18 +35,46 @@ from relay.sim.runner import ProxyRunner                           # noqa: E402
 E0_VERSION = "v0000"
 
 
-def make_proposer(kind: str, model: str = ""):
+def make_proposer(kind: str, model: str = "", effort: str = ""):
     if kind == "grid":
         from relay.structure.proposer import GridProposer
 
         return GridProposer()
     from relay.structure.claude import ClaudeConfig, ClaudeProposer
 
-    return ClaudeProposer(ClaudeConfig(**({"model": model} if model else {})))
+    cfg = ClaudeConfig(**{k: v for k, v in (("model", model), ("effort", effort)) if v})
+    if kind == "claude-cli":                     # the local Claude Code login, no API key
+        from relay.structure.claude_cli import ClaudeCLIProposer
+
+        return ClaudeCLIProposer(cfg)
+    return ClaudeProposer(cfg)
 
 
 def cases_for(source: str, seed: int):
-    """(improvement, held-out, third) cases."""
+    """(improvement, held-out, third) cases.
+
+    ``carla:<run>``: every maneuver of every route of that CARLA run is an improvement case (the
+    failures to repair and the regression scenes); no held-out split.
+    """
+    if source.startswith("carla:"):
+        from relay.sim.cases import run_cases
+
+        return run_cases(source), [], []
+    if source.startswith("handover:"):           # handover:<name>[@<episode regex>], see relay.sim.cases.handover_cases
+        from relay.sim.cases import handover_cases
+
+        name, _, regex = source[len("handover:"):].partition("@")
+        return handover_cases(name, regex), [], []
+    if source.startswith("handover-stuck:"):     # the same, plus lane_bypass asked where those runs sat stuck
+        from relay.sim.cases import handover_cases, stuck_bypass_cases
+
+        name, _, regex = source[len("handover-stuck:"):].partition("@")
+        return handover_cases(name, regex) + stuck_bypass_cases(name, regex), [], []
+    if source.startswith("handover-located:"):   # the same, with lane_bypass at the located stuck decisions
+        from relay.sim.cases import handover_cases, located_bypass_cases
+
+        name, _, regex = source[len("handover-located:"):].partition("@")
+        return handover_cases(name, regex) + located_bypass_cases(name, regex), [], []
     if source == "synthetic":
         from relay.sim.synthetic import creep_cases
 
@@ -69,9 +97,14 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="proxy")
     ap.add_argument("--rounds", type=int, default=1)
-    ap.add_argument("--proposer", choices=("grid", "claude"), default="grid")
+    ap.add_argument("--proposer", choices=("grid", "claude", "claude-cli"), default="grid")
     ap.add_argument("--model", default="")
-    ap.add_argument("--cases", choices=("e0", "synthetic"), default="e0")
+    ap.add_argument("--effort", default="")
+    ap.add_argument("--cases", default="e0", help="e0 | synthetic | carla:<run dir under artifacts/carla> | handover:<handover_eval name>[@<episode regex>]")
+    ap.add_argument("--targets", choices=("all", "implicated"), default="all",
+                    help="implicated: only proxy failures of maneuvers a real CARLA failure implicates")
+    ap.add_argument("--target-regex", default="",
+                    help="investigate only failures whose episode matches, e.g. '^Base_CustomObstacles_'")
     ap.add_argument("--budget", type=int, default=LoopConfig.budget)
     ap.add_argument("--max-failures", type=int, default=None, help="investigations per round (default: all)")
     ap.add_argument("--workers", type=int, default=None)
@@ -81,9 +114,10 @@ def main() -> None:
 
     run, store, ledger, repairers = open_run(args.name, args.fresh)
     improvement, held_out, third = cases_for(args.cases, args.seed)
-    cfg = LoopConfig(budget=args.budget, seed=args.seed)
+    cfg = LoopConfig(budget=args.budget, seed=args.seed, targets=args.targets, target_regex=args.target_regex)
     (run / "run.json").write_text(json.dumps(
         {"cases": args.cases, "seed": args.seed, "proposer": args.proposer, "model": args.model,
+         "effort": args.effort, "targets": args.targets, "target_regex": args.target_regex, "budget": args.budget,
          "improvement": len(improvement), "held_out": len(held_out), "third": len(third)}, indent=1) + "\n")
     done = repairers.indices()
     first = done[-1] if done else 0
@@ -92,7 +126,7 @@ def main() -> None:
         repairers.save(repairer)                                  # I_0
     print(f"run {run}: {len(improvement)} improvement cases, library {store.head}, repairer {repairer.name}")
     with ProxyRunner(workers=args.workers) as runner:
-        ctx = Context(store, ledger, runner, make_proposer(args.proposer, args.model), improvement, cfg)
+        ctx = Context(store, ledger, runner, make_proposer(args.proposer, args.model, args.effort), improvement, cfg)
         for t in range(first, first + args.rounds):
             t0 = time.time()
             report, repairer = run_round(ctx, repairer, t, max_failures=args.max_failures)

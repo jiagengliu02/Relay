@@ -9,7 +9,7 @@ where it will usually be used and at the edges of what it authorizes.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -68,10 +68,21 @@ def rehearse(runner: Runner, current: Path, candidate: Path, target: Sequence[Ca
     the candidate answers the same scenes with another primitive (a newly
     added one); it must list the same scenes in the same order.
     """
+    from relay.sim.runner import DECLINES
+
     r_tasks = tasks_for(regression, regression_seeds if regression_seeds is not None else seeds)
     sides = []
     for lib, cases in ((current, target), (candidate, candidate_target or target)):
         t_tasks = tasks_for(cases, seeds, measures)
         results = runner.run(lib, t_tasks + r_tasks)
         sides.append(Side(results[:len(t_tasks)], results[len(t_tasks):]))
+    if candidate_target:
+        # A new primitive that declines (or that the verifier rejects) hands the step back
+        # to routing, which in these scenes chose the original primitive: the rollout is the
+        # current side's rollout of the same seed, not a decline credit.
+        cur, cand = sides
+        merged = [c if c.status not in DECLINES else replace(o, measures={**o.measures, **{
+                      k: v for k, v in c.measures.items() if v is not None}})
+                  for o, c in zip(cur.target, cand.target)]
+        sides[1] = Side(merged, cand.regression)
     return Paired(sides[0], sides[1], rollouts=sum(len(s.target) + len(s.regression) for s in sides))

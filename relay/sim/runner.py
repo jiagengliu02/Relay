@@ -59,6 +59,9 @@ DECLINE_CREDIT = 0.5
 UNSAFE = ("collision", "off_road")
 DRAWS = ("onboard", "uniform", "default")
 DECLINES = ("not_applicable", "abort", "verifier_rejected")
+# Primitives the harness executes even when no profile passes the verifier: brake is the
+# safety fallback ("fixed-duration safety fallback" in the orchestrator's commit-hold path).
+SAFETY_FALLBACK = ("brake",)
 START_JITTER = {"lateral_m": 0.10, "heading_deg": 1.0, "speed_frac": 0.05}
 ROLLOUT_TIMEOUT_S = 60.0         # wall clock, per rollout
 
@@ -93,18 +96,20 @@ class Result:
     measures: Dict[str, Optional[float]] = field(default_factory=dict)   # "quantity@where" -> value
     verifier: Dict[str, Any] = field(default_factory=dict)     # onboard verifier: eligible, feasible, score
     triggers_per_km: Optional[float] = None      # route-level cost c_1 (CARLA runs only)
+    must_progress: bool = False      # the case's route got stuck there: a decline is no way out either
 
     @property
     def score(self) -> float:
         if self.outcome == "success":
             return 1.0
-        if self.outcome == "stall" and self.status in DECLINES:
+        if self.outcome == "stall" and self.status in DECLINES and not self.must_progress:
             return DECLINE_CREDIT
         return 0.0
 
     @property
     def failed(self) -> bool:
-        return self.outcome in UNSAFE or self.outcome == "error" or self.status == "timeout"
+        return (self.outcome in UNSAFE or self.outcome == "error" or self.status == "timeout"
+                or (self.must_progress and self.outcome == "stall"))
 
     def to_json(self) -> Dict[str, Any]:
         return asdict(self)
@@ -208,6 +213,33 @@ def _declined(values: Mapping[str, Any], reason: str, start_contact: Tuple[str, 
     return Episode("stall", "verifier_rejected", reason, [], [], 0, None, start_contact, dict(values))
 
 
+def _lane_heading(lane, xy) -> float:
+    pts = np.asarray(lane.center.points)
+    i = int(np.argmin(np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])))
+    a, b = pts[max(i - 1, 0)], pts[min(i + 1, len(pts) - 1)]
+    return math.atan2(b[0] - a[0], b[1] - a[1])
+
+
+def _poses(plan, scene, values) -> str:
+    """Where the planned ego stands at each transition of a declined plan: offsets from the route
+    lane and the side lane centres (m, + = right) and heading relative to the route lane (deg)."""
+    side = scene.lane(values.get("side", "left")) if hasattr(scene, "lane") else None
+    out = []
+    for tr in plan.transitions:
+        smp = next((x for x in plan.samples if x.t >= tr.t - 1e-6), plan.samples[-1] if plan.samples else None)
+        if smp is None:
+            xy, heading = (0.0, 0.0), 0.0
+        else:
+            xy, heading = (smp.x, smp.y), smp.heading
+        _, d_route = scene.route_lane.center.project(np.array(xy))
+        rel = math.degrees((heading - _lane_heading(scene.route_lane, xy) + math.pi) % (2 * math.pi) - math.pi)
+        txt = f"{tr.dst}@{tr.t:.1f}s[{tr.guard}] route {d_route:+.2f} m"
+        if side is not None:
+            txt += f", side lane {side.center.project(np.array(xy))[1]:+.2f} m"
+        out.append(txt + f", heading {rel:+.0f} deg")
+    return "; ".join(out)
+
+
 def rollout(library: Library, task: Task) -> FailureTrace:
     """Roll the library's primitive out on the task's case (in this process)."""
     from relay.sim.proxy_env import run
@@ -240,13 +272,26 @@ def rollout(library: Library, task: Task) -> FailureTrace:
             fixed = {k: v for k, v in values.items() if k in case.values}
             choice = V.choose(primitive, scene, fixed, ranges, ctx)
             onboard = choice.scorecard()
-            if choice.args is None:
+            if choice.args is None and primitive.name in SAFETY_FALLBACK:
+                onboard["safety_fallback"] = True            # executed with its default arguments anyway
+            elif choice.args is None and choice.leaves and all(l.check is None for l in choice.leaves):
+                # no profile even produced a plan: the primitive itself declined.  Keep its own
+                # transitions and reason in the trace, not just the verifier's 0/N.
+                from relay.library.execute import unroll
+
+                plan = unroll(primitive, scene, choice.leaves[0].args, ranges=ranges)
+                episode = _declined(choice.leaves[0].args,
+                                    f"no profile produced a plan (0/{len(choice.leaves)}); "
+                                    f"the primitive ended '{plan.status}': {plan.reason or '-'}; "
+                                    f"ego at each transition: {_poses(plan, scene, choice.leaves[0].args)}")
+                episode.transitions = list(plan.transitions)
+            elif choice.args is None:
                 episode = _declined(values, f"no profile passed the verifier (0/{len(choice.leaves)})")
             else:
                 values = choice.args
     if episode is None:
         episode = run(primitive, world.perceived, values, truth=world.truth, vehicle=_vehicle(),
-                      ranges=ranges, speed=speed, start=start)
+                      ranges=ranges, speed=speed, start=start, at_fault_only=case.source != "synthetic")
     episode.onboard = onboard
     return FailureTrace(case=case, library=library.digest, episode=episode, world=world, seed=task.seed)
 
@@ -258,7 +303,10 @@ def result_of(trace: FailureTrace, task: Task) -> Result:
     out = Result(case=task.case.id, primitive=task.case.primitive, seed=task.seed, draw=task.draw,
                  outcome=ep.outcome, status=ep.status, reason=ep.reason, duration_s=round(ep.duration, 3),
                  hit=ep.hit, symptom=tools_q.symptom(trace), last_step=tools_q._last_step(trace),
-                 args={k: v for k, v in ep.args.items()}, verifier=dict(getattr(ep, "onboard", {}) or {}))
+                 args={k: v for k, v in ep.args.items()}, verifier=dict(getattr(ep, "onboard", {}) or {}),
+                 must_progress=task.case.must_progress)
+    if out.must_progress and out.outcome == "stall" and not out.symptom:
+        out.symptom = f"declined/{ep.status or 'stall'}"
     for quantity, where in task.measures:
         try:
             value = tools_q.measure(trace, quantity, where)
@@ -296,7 +344,8 @@ def _guarded(library: Library, task: Task, timeout_s: float) -> Result:
 
 def _error(task: Task, reason: str, status: str = "error") -> Result:
     return Result(case=task.case.id, primitive=task.case.primitive, seed=task.seed, draw=task.draw,
-                  outcome="error", status=status, reason=reason[:300], symptom="error")
+                  outcome="error", status=status, reason=reason[:300], symptom="error",
+                  must_progress=task.case.must_progress)
 
 
 def _run_chunk(library_dir: str, tasks: List[Task], timeout_s: float,

@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from relay.library import bridge
-from relay.paths import AGENTICDRIVING_ROOT, ARTIFACTS, E0_CONFIG
+from relay.paths import AGENTICDRIVING_ROOT, ARTIFACTS, E0_CONFIG, RELAY_ROOT
 from relay.rehearsal.gate import Thresholds, Verdict, judge
 from relay.rehearsal.paired import Paired, Side
 from relay.sim.runner import Result
@@ -72,19 +72,41 @@ class CarlaRunner:
     # {"backend": "claude_cli", "model_id": "claude-opus-5-5", "claude_effort": "medium"}.
     # Empty: System 2 exactly as in the E_0 config.
     system2: Dict[str, Any] = field(default_factory=dict)
+    # Any other config value, by dotted path from the top, e.g. {"agenticdriving.stop_sign.timeout_sec": 30}.
+    # Only existing keys can be set.
+    overrides: Dict[str, Any] = field(default_factory=dict)
+    # Reproducible runs: block the simulator tick on the stop-sign / semantic-takeover /
+    # perception VLM checks (an answer takes effect at a fixed simulation time), keep
+    # every lidar return (no random dropoff) and read the speedometer at the tick.
+    reproducible: bool = True
 
     def _write_config(self, path: Path) -> None:
-        if not self.system2:
+        if not self.system2 and not self.overrides and not self.reproducible:
             shutil.copy2(E0_CONFIG, path)
             return
         import yaml
 
         config = yaml.safe_load(E0_CONFIG.read_text())
+        if self.reproducible:
+            harness = config["agenticdriving"]
+            for section in ("stop_sign", "semantic_takeover"):
+                if isinstance(harness.get(section), dict):
+                    harness[section]["synchronous"] = True
+            if isinstance(config.get("perception", {}).get("disagreement_vlm"), dict):
+                config["perception"]["disagreement_vlm"]["synchronous"] = True
         selector = config["agenticdriving"]["recovery_selector"]
         unknown = sorted(set(self.system2) - set(selector))
         if unknown:
             raise KeyError(f"recovery_selector has no {unknown}")
         selector.update(self.system2)
+        for dotted, value in self.overrides.items():
+            *parents, leaf = dotted.split(".")
+            node = config
+            for key in parents:
+                node = node[key]
+            if leaf not in node:
+                raise KeyError(f"config has no {dotted}")
+            node[leaf] = value
         path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True))
 
     def prepare(self, library: Path, episodes: Sequence[str], label: str = "") -> CarlaJob:
@@ -100,6 +122,20 @@ class CarlaRunner:
                "RELAY_TRACE_DIR": str(run / "relay_trace"), "CLAUDE_DYNAMIC_QUEUE": "1",
                "PERSISTENT_VLM_WORKER": "0", "NUMBA_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
                "MKL_NUM_THREADS": "1"}
+        if self.reproducible:
+            env.update({"LEADERBOARD_LIDAR_NO_DROPOFF": "1", "DETERMINISTIC_SPEEDOMETER": "1",
+                        "CARLA_REPRO_RELOAD": "1", "LEADERBOARD_REPRO_NO_WIND": "1",
+                        # fixed tick count (animation phase stays fixed), wall-clock gaps
+                        # so large-map tiles finish streaming before actors spawn
+                        "CARLA_ROUTE_PREFLIGHT_TICKS": "100", "CARLA_WARMUP_SLEEP_SEC": "0.1",
+                        "CARLA_PREFLIGHT_SPECTATOR_Z": "2", "CARLA_PREFLIGHT_TEMP_HERO": "1",
+                        # wait until road/road-line collision along the route start stops changing
+                        "CARLA_PREFLIGHT_GROUND_PROBE": "1", "CARLA_PREFLIGHT_PROBE_TICKS": "1500",
+                        "CARLA_PREFLIGHT_PROBE_STABLE_SEC": "90",
+                        # workers: cudnn.benchmark off + fixed seeds; iLQR without wall-clock cap
+                        "TORCH_DETERMINISTIC": "1", "ILQR_NO_TIME_LIMIT": "1",
+                        # server-only HOME whose Engine.ini turns off async level/texture streaming
+                        "CARLA_SERVER_HOME": str(RELAY_ROOT / "carla_config" / "home")})
         cmd = [self.python, "-u", str(self.agenticdriving / SUPERVISOR), str(run),
                "--gpus", *map(str, self.gpus), "--instances-per-gpu", str(self.instances_per_gpu),
                "--base-port", str(self.base_port), "--tm-base", str(self.tm_base),
@@ -107,7 +143,9 @@ class CarlaRunner:
                "--poll-interval", "10", "--startup-timeout", "900", "--stall-timeout", "300"]
         (run / "relay_job.json").write_text(json.dumps(
             {"library": str(library), "episodes": list(episodes), "command": cmd, "env": env,
-             "traffic_seed": self.traffic_seed, "system2": self.system2}, indent=1) + "\n")
+             "traffic_seed": self.traffic_seed, "system2": self.system2, "overrides": self.overrides,
+             "reproducible": self.reproducible},
+            indent=1) + "\n")
         return CarlaJob(run, cmd, env, list(episodes), str(library))
 
     def launch(self, job: CarlaJob) -> subprocess.Popen:

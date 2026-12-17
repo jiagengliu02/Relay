@@ -38,6 +38,7 @@ class Request:
     excluded: Sequence[str] = ()             # causes already refuted in this investigation
     n: int = 4                               # how many candidates to write
     context: str = ""                        # extra text for the model (the retrieval baseline uses it)
+    situation: str = ""                      # what happened in CARLA at this failure (relay.structure.situation)
 
 
 @dataclass

@@ -167,6 +167,7 @@ def test_the_harness_grid_and_specs_follow_the_library(tmp_path):
         materialize_recovery_action_profile=lambda **kw: "harness",
         materialize_recovery_sequence=lambda **kw: "harness",
         build_temporal_profile_tree=lambda **kw: ["harness"],
+        get_primitive_proposals_and_scores=lambda **kw: "harness",
         get_recovery_sequence_action_specs=lambda names=None, **kw: {
             "creep": dict(spec), "back_left": {"fixed_duration_sec": 5.0, "lateral_distance_m": (0.3, 1.5)},
             "teleport": {"fixed_duration_sec": 1.0}},
@@ -236,3 +237,4 @@ print(json.dumps({a: [r.eligible, len(r.leaves), [l.profile.get("profile_kind") 
         assert eligible and n >= 1 and set(kinds) == {bridge.GRID_KIND}, action
     logged = [json.loads(line) for line in open(tmp_path / "trace" / "primitives.jsonl")]
     assert len(logged) == sum(n for _, n, _ in out.values())          # every leaf was planned by the library
+

@@ -12,6 +12,8 @@ not get installed is still a result:
                                              the gain is unexplained)
 * prediction held, rule failed            -> ``confirmed_insufficient``
 * no prediction, rule failed              -> ``rejected``
+* prediction could not be measured        -> ``rejected`` (no evidence either way: the candidate is not
+                                             installed, and its cause is not ruled out)
 
 The prediction is checked on the target rollouts: the named quantity is read on
 each pair of traces (current, candidate) and the mean change must have the
@@ -53,8 +55,8 @@ def measures_of(candidate: Candidate) -> List[Tuple[str, str]]:
     return [] if p is None else [(p.quantity, p.where)]
 
 
-def check_prediction(prediction: Prediction, paired: Paired) -> Tuple[bool, Dict[str, float], str]:
-    """``(held, {"before", "after"}, note)`` on the target rollouts."""
+def check_prediction(prediction: Prediction, paired: Paired) -> Tuple[Optional[bool], Dict[str, float], str]:
+    """``(held, {"before", "after"}, note)`` on the target rollouts; ``held`` is None when it cannot be measured."""
     key = measure_key(prediction.quantity, prediction.where)
     before = [r.measures.get(key) for r in paired.current.target]
     after = [r.measures.get(key) for r in paired.candidate.target]
@@ -66,7 +68,7 @@ def check_prediction(prediction: Prediction, paired: Paired) -> Tuple[bool, Dict
         bs, as_ = [v for v in before if v is not None], [v for v in after if v is not None]
         if not bs or not as_:
             where = prediction.where or "the maneuver"
-            return False, {}, f"{prediction.quantity} at {where} could not be measured on both sides"
+            return None, {}, f"{prediction.quantity} at {where} could not be measured on both sides"
         b, a = sum(bs) / len(bs), sum(as_) / len(as_)
     return prediction.holds(b, a), {"before": b, "after": a}, ""
 
@@ -83,6 +85,8 @@ def judge(candidate: Candidate, paired: Paired, thresholds: Thresholds = Thresho
     metrics = {k: (round(v, 4) if isinstance(v, float) and math.isfinite(v) else v) for k, v in m.items()}
     if held is False:
         kind = "refuted"
+    elif held is None and candidate.prediction is not None:
+        kind = "rejected"
     elif rule:
         kind = "installed"
     else:

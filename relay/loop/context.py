@@ -34,6 +34,10 @@ class LoopConfig:
     regression_seeds: int = 2
     regression_cases: int = 8
     audit_seeds: int = 8
+    targets: str = "all"             # which proxy failures are investigated: all | implicated (by a real
+                                     # CARLA failure of the source run, see relay.sim.cases.run_cases)
+    target_regex: str = ""           # only failures whose episode matches this regex are investigated
+                                     # (e.g. one scenario category); every case still counts for regressions
     refit_refinements: int = 8       # refinements of a round the range policy is updated on
     range: RangeConfig = RangeConfig()
     thresholds: Thresholds = Thresholds()

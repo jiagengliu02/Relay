@@ -30,6 +30,7 @@ import itertools
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -349,21 +350,22 @@ def frame_of(case, world) -> Tuple[Frame, Callable]:
         frame = Frame()
         return frame, LaneProbe(world.base, frame)
     from relay.sim import scenes
+    from relay.sim.cases import run_of
 
-    det = scenes._record_at(scenes.telemetry(case.episode), case.frame)
-    roll, pitch = _rotation(case.episode, det.frame)
+    run = run_of(case.source)
+    det = scenes._record_at(scenes.telemetry(case.episode, run), case.frame)
+    roll, pitch = _rotation(case.episode, det.frame, str(run))
     frame = Frame(world.origin[0], world.origin[1], world.origin[2], det.z, roll, pitch)
     town = scenes.town_map()
     return frame, MapProbe(town.map, town._carla)
 
 
 @lru_cache(maxsize=64)
-def _rotation(episode: str, frame: int) -> Tuple[float, float]:
+def _rotation(episode: str, frame: int, run: str) -> Tuple[float, float]:
     import json
-    from relay.paths import E0_RUN
     from relay.sim.scenes import _scenario_dir
 
-    with open(_scenario_dir(E0_RUN / "episodes" / episode) / "perception_telemetry.jsonl") as fh:
+    with open(_scenario_dir(Path(run) / "episodes" / episode) / "perception_telemetry.jsonl") as fh:
         for line in fh:
             r = json.loads(line)
             if r.get("consumed_frame_index") == frame:

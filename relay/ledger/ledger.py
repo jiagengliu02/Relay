@@ -64,7 +64,11 @@ class Ledger:
         if trial_id in self._outcome:
             raise LedgerError(f"trial {trial_id!r} already has an outcome")
         has_prediction = self._chosen[trial_id]["trial"]["candidate"]["prediction"] is not None
-        if has_prediction != (outcome.prediction_held is not None) and outcome.kind != "range_collapse":
+        given = outcome.prediction_held is not None
+        # A prediction may go unchecked: the range collapsed before any rehearsal, or the
+        # predicted quantity could not be measured on both sides (the trial is then rejected).
+        unchecked_ok = outcome.kind in ("range_collapse", "rejected")
+        if given and not has_prediction or has_prediction and not given and not unchecked_ok:
             raise LedgerError("prediction_held must be given exactly when the candidate carries a prediction")
         self._append({"entry": "outcome", "trial_id": trial_id, "outcome": outcome.to_json()})
         return self.record(trial_id)
