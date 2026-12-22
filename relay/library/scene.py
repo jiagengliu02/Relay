@@ -115,6 +115,9 @@ class Scene:
     right: Optional[Lane] = None
     objects: Tuple[Obj, ...] = ()
     t: float = 0.0                    # seconds since the scene was observed
+    speed_limit_mps: Optional[float] = None   # the road's speed limit from the map, when perception reports it
+    occluders: Optional[Tuple[Tuple[float, float], ...]] = None   # where the front radars get standing returns
+                                                                 # close by (None: not measured)
 
     # -- lanes ---------------------------------------------------------------
     def lane(self, side: str) -> Optional[Lane]:
@@ -129,7 +132,10 @@ class Scene:
         ego = self.ego if speed_mps is None else replace(self.ego, speed_mps=speed_mps)
         return replace(self, ego=ego, route_lane=self.route_lane.reframe(x, y, heading),
                        left=opt(self.left), right=opt(self.right),
-                       objects=tuple(o.reframe(x, y, heading) for o in self.objects))
+                       objects=tuple(o.reframe(x, y, heading) for o in self.objects),
+                       occluders=None if self.occluders is None else
+                       tuple((float(a), float(b)) for a, b in _to_frame(np.array(self.occluders, dtype=float).reshape(-1, 2),
+                                                                        x, y, heading)))
 
     # -- prediction ----------------------------------------------------------
     def advance(self, dt: float) -> "Scene":

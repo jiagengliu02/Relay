@@ -242,6 +242,25 @@ class Execution:
         self.history.extend(self.plan.transitions)
         self.replanned = True
 
+    def reroll(self, scene: Scene) -> bool:
+        """Run the current step again from the live state (the edge that entered it, forced), so the
+        plan starts where the vehicle actually is instead of where tracking should have put it.
+        Returns whether a new plan was made."""
+        i = self.plan.segment_at(self.t)
+        if i is None:
+            return False
+        step = self.plan.segments[i].step
+        tr = next((h for h in reversed(self.history) if h.dst == step), None)
+        if tr is None:
+            return False
+        edge = next((e for e in self.primitive.out(tr.src)
+                     if e.dst_name == step and e.guard_name == tr.guard), None)
+        if edge is None:
+            return False
+        self._replan(scene, after=tr.src, take=edge)
+        self._sync_step()
+        return True
+
     def tick(self, scene: Scene, dt: float = FINE_DT) -> Plan:
         """Advance primitive time by ``dt`` and re-evaluate guards on the live scene."""
         self.replanned = False

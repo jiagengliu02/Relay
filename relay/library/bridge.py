@@ -62,15 +62,17 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import threading
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from relay.library.execute import Execution, Plan, unroll
-from relay.library.geometry import Polyline
+from relay.library.geometry import Polyline, box_corners
 from relay.library.scene import Ego, Lane, Limits, Obj, Scene, straight_lane
 from relay.library.search import TREE_BUDGET, grid
 from relay.library.store import Library, load_library
@@ -187,7 +189,21 @@ def scene_from_info(info: Mapping[str, Any], privileged_info: Any = None,
             continue
         kind = _KIND.get(str(a.get("object_type", "vehicle")).lower(), "static")
         objects.append(Obj(str(a.get("agent_id", k)), kind, x, y, heading, max(length, 0.2), max(width, 0.2), vx, vy))
-    return Scene(Ego(speed, limits), route, sides["left"], sides["right"], tuple(objects))
+    try:
+        speed_limit = float(info.get("relay_speed_limit_mps")) if info.get("relay_speed_limit_mps") else None
+    except (TypeError, ValueError, AttributeError):
+        speed_limit = None
+    occluders = None
+    if os.environ.get("RELAY_RADAR_OCCLUDERS") and frame is not None:
+        # perception_helper (same process) keeps where the front radars get standing returns close by
+        ph = sys.modules.get("perception_helper")
+        last = getattr(ph, "RELAY_LAST_OCCLUDERS", None) if ph is not None else None
+        if last is not None:
+            pos, forward, right = frame
+            rel = np.asarray(last[1], dtype=np.float64).reshape(-1, 2) - pos
+            occluders = tuple((float(a), float(b)) for a, b in zip(rel @ right, rel @ forward))
+    return Scene(Ego(speed, limits), route, sides["left"], sides["right"], tuple(objects), speed_limit_mps=speed_limit,
+                 occluders=occluders)
 
 
 # --------------------------------------------------------------------------- plans
@@ -219,6 +235,56 @@ class Bridge:
         # set while the harness builds its candidate batch: it stacks every candidate into one
         # array, so each plan is cut to the length it asked for (the whole plan stays in _recent)
         self._batch = threading.local()
+        # (timestamp, world xy of every perceived vehicle) for the library's stationary-vehicle option
+        self._seen: "deque[Tuple[float, np.ndarray]]" = deque(maxlen=400)
+        self._seen_lock = threading.Lock()
+
+    # ------------------------------------------------------------ the scene the primitives get
+    def _scene(self, info: Mapping[str, Any], privileged_info: Any) -> Scene:
+        """:func:`scene_from_info`, prepared as the library's ``scene.json`` asks.
+
+        ``stationary_vehicles``: a perceived vehicle within ``radius_m`` of where a vehicle was
+        perceived ``min_age_s`` to ``max_age_s`` ago, having moved slower than ``max_mps`` since, is
+        given zero velocity.  Perception reports cars that stopped for the ego as still moving at a
+        few m/s (custobs_r2: 73 of 82 stalemate frames), while their position stays put; its track
+        ids change from frame to frame, so the match is by position.
+        """
+        opt = self.library.scene.get("stationary_vehicles")
+        if not opt:
+            return scene_from_info(info, privileged_info)
+        agents = _agents(privileged_info)
+        try:
+            now = float(info.get("timestamp", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return scene_from_info(info, privileged_info)
+        pts, idx = [], []
+        for k, a in enumerate(agents):
+            if _KIND.get(str(a.get("object_type", "vehicle")).lower(), "static") != "vehicle":
+                continue
+            pos = a.get("agent_pos_world")
+            if pos is None:
+                continue
+            pts.append(np.asarray(pos, dtype=np.float64).reshape(-1)[:2])
+            idx.append(k)
+        cur = np.array(pts) if pts else np.zeros((0, 2))
+        radius, lo, hi = float(opt.get("radius_m", 1.0)), float(opt.get("min_age_s", 0.5)), float(opt.get("max_age_s", 3.0))
+        max_mps = float(opt.get("max_mps", 0.6))
+        standing = set()
+        with self._seen_lock:
+            past = [(t, p) for t, p in self._seen if lo <= now - t <= hi and len(p)]
+            if not self._seen or self._seen[-1][0] != now:
+                self._seen.append((now, cur))
+        for j, k in enumerate(idx):
+            for t, p in past:
+                d = float(np.min(np.hypot(*(p - cur[j]).T)))
+                if d <= min(radius, max_mps * (now - t)):
+                    standing.add(k)
+                    break
+        if not standing:
+            return scene_from_info(info, privileged_info)
+        fixed = [dict(a, agent_vel_vec=(0.0, 0.0), agent_velo=0.0) if k in standing else a
+                 for k, a in enumerate(agents)]
+        return scene_from_info(info, {"agents": fixed})
 
     # ------------------------------------------------------------ closed-loop execution
     def _match_committed(self, name: str, states: Any) -> Optional[Dict[str, Any]]:
@@ -246,10 +312,24 @@ class Bridge:
         hold.pop("phase_blocked_since_ts", None)
         hold["execute_seconds"] = max(len(traj), 1) * float(hold.get("plan_dt_sec", 0.5))
 
+    def _adopt_stand(self, orch: Any, hold: Dict[str, Any], info: Mapping[str, Any]) -> None:
+        """Make the hold stand where the car is for the next second."""
+        n = max(int(hold.get("output_num_poses", 6)), MIN_POSES)
+        traj = np.zeros((n, 2), dtype=np.float32)
+        pose = orch._info_to_pose(info)
+        hold["world_plan"] = np.asarray(orch._local_plan_to_world(traj, pose), dtype=np.float32)
+        hold["states"] = np.zeros((n, 2), dtype=np.float32)
+        hold["start_ts"] = float(info.get("timestamp", 0.0))
+        hold["prog"] = 0
+        hold["phase_start_prog"] = 0
+        hold["phase_start_ego_pos"] = None
+        hold.pop("phase_blocked_since_ts", None)
+        hold["execute_seconds"] = 1.0
+
     def _verified(self, orch: Any, plan: Plan, hold: Mapping[str, Any], info: Mapping[str, Any],
                   privileged_info: Any) -> bool:
         verifier = getattr(orch, "verifier", None)
-        if verifier is None:
+        if verifier is None or hold.get("_relay_forced"):
             return True
         traj, states = plan_arrays(plan, int(hold.get("output_num_poses", 6)))
         if not np.any(np.abs(states[:, 0]) > 0.05):
@@ -289,7 +369,7 @@ class Bridge:
             if values is None:
                 self._log_event(name, "closed_loop_unmatched", info)
                 return
-            scene = scene_from_info(info, privileged_info)
+            scene = self._scene(info, privileged_info)
             ex = Execution(prim, scene, values, ranges=self.library.range_of(prim.name))
             if not ex.plan.ok or not ex.plan.samples or not self._verified(orch, ex.plan, hold, info,
                                                                             privileged_info):
@@ -304,9 +384,56 @@ class Bridge:
         if dt <= 0.0:
             return
         cl["last_ts"] = now
-        scene = scene_from_info(info, privileged_info)
+        scene = _signed(self._scene(info, privileged_info), ex.plan, ex.t)
+        renew_s = _renew_s()
+        if renew_s > 0.0 and now - float(cl.setdefault("start_ts", now)) < renew_s:
+            # waiting is live here: rather than run out of `hold_max_s` and hand the car back to System 0
+            # (which then drives into the gap that was just judged too short), start the primitive again
+            left = ex.plan.t0 + ex.plan.duration - ex.t
+            steps = {s.step for s in ex.plan.segments if s.t1 > ex.t}
+            if left <= 1.0 and steps <= {"hold"} and ex.plan.status == "exit":
+                fresh = Execution(ex.primitive, scene, ex.values, ranges=ex.ranges, params=ex.params)
+                if fresh.plan.ok and fresh.plan.samples and self._verified(orch, fresh.plan, hold, info, privileged_info):
+                    cl["ex"] = ex = fresh
+                    self._adopt(orch, hold, ex.plan, info)
+                    self._log(name + "@closed_loop_renew", ex.plan, info)
+                    return
+        stand = cl.get("stand_ts")
+        if stand is not None:
+            # a replan was refused while the car was out of its lane: it stands, and the refused step is
+            # planned again from the live pose until the verifier takes it or the wait runs out
+            if now - float(cl.get("reroll_ts", -1e9)) >= REROLL_EVERY_S:
+                cl["reroll_ts"] = now
+                if ex.reroll(scene) and ex.plan.ok and ex.plan.samples and self._verified(
+                        orch, ex.plan, hold, info, privileged_info):
+                    cl.pop("stand_ts", None)
+                    self._adopt(orch, hold, ex.plan, info)
+                    self._log(name + "@closed_loop_resume", ex.plan, info)
+                    return
+            if now - float(stand) >= STAND_ON_REJECT_MAX_S:
+                hold["execute_seconds"] = 0.0
+                self._log(name + "@closed_loop_stand_end", ex.plan, info)
+                return
+            self._adopt_stand(orch, hold, info)
+            return
         before = ex.plan
         plan = ex.tick(scene, dt)
+        if not ex.replanned and _reroll_enabled() and now - float(cl.get("reroll_ts", -1e9)) >= REROLL_EVERY_S:
+            # a long moving step (moving out, giving the lane back, merging) is otherwise tracked from the
+            # pose it was planned at; the harness's guard checks it from the pose the car really has
+            cl["reroll_ts"] = now
+            seg = before.segment_at(ex.t)
+            moving = seg is not None and before.segments[seg].t1 - ex.t > REROLL_EVERY_S
+            if moving:
+                saved = (ex.plan, list(ex.history), ex._step, ex._step_entered_t)
+                if ex.reroll(scene) and ex.plan.ok and ex.plan.samples and self._verified(
+                        orch, ex.plan, hold, info, privileged_info):
+                    self._adopt(orch, hold, ex.plan, info)
+                    self._log(name + "@closed_loop_reroll", ex.plan, info)
+                else:
+                    ex.plan, ex.history, ex._step, ex._step_entered_t = saved
+                    ex.replanned = False
+                return
         if not ex.replanned:
             return
         if not self._verified(orch, plan, hold, info, privileged_info):
@@ -315,12 +442,102 @@ class Bridge:
                         None) if ended else None
             self._log(name + "@closed_loop_rejected", plan, info)
             if loop is None:
+                if _stand_on_reject() and _out_of_lane(scene):
+                    # ending the hold here hands a car halfway across the line to System 0 (c22 0020 r0:
+                    # it drove on into the oncoming lane at 4 m/s): stand and keep trying the refused step
+                    cl["stand_ts"] = now
+                    cl["reroll_ts"] = now
+                    self._adopt_stand(orch, hold, info)
+                    self._log(name + "@closed_loop_stand", plan, info)
+                    return
                 hold["execute_seconds"] = 0.0             # ends the hold this tick
                 return
             ex._replan(scene, after=ended, take=loop)
             plan = ex.plan
         self._adopt(orch, hold, plan, info)
         self._log(name + "@closed_loop", plan, info)
+        if hold.get("_relay_forced"):
+            self._log_scene(name + "@cl_scene", scene, info)
+
+    def force_start(self, orch: Any, spec: Mapping[str, Any], info: Mapping[str, Any], privileged_info: Any) -> bool:
+        """Commit the forced primitive as a closed-loop hold; False when it does not apply here."""
+        name = str(spec["name"])
+        prim, fixed = self.resolve(name)
+        scene = self._scene(info, privileged_info)
+        values = {**dict(spec.get("args") or {}), **fixed}
+        ex = Execution(prim, scene, values, ranges=self.library.range_of(prim.name))
+        self._log(name + "@forced_start", ex.plan, info)
+        self._log_scene(name + "@forced_scene", scene, info)
+        if not ex.plan.ok or not ex.plan.samples:
+            return False
+        n = int(getattr(orch, "_last_output_num_poses", 6) or 6)
+        hold: Dict[str, Any] = {
+            "name": name, "output_num_poses": n, "plan_dt_sec": 0.5, "prog": 0, "phase_start_prog": 0,
+            "phase_start_ego_pos": None, "start_dac_tier": 1.0, "dac_exit_reached": True,
+            "lane_borrowed_lane_seen": False, "lane_bypass_route_reentry_streak": 0,
+            "sequence_step": None, "sequence_context": None, "_relay_forced": True,
+            "_relay_cl_checked": True,
+        }
+        now = float(info.get("timestamp", 0.0) or 0.0)
+        hold["_relay_cl"] = {"ex": ex, "last_ts": now, "start_ts": now}
+        self._adopt(orch, hold, ex.plan, info)
+        orch._recovery_hold = hold
+        return True
+
+    def _log_scene(self, label: str, scene: Scene, info: Mapping[str, Any]) -> None:
+        """The scene a primitive was given (diagnostics for isolated tests)."""
+        if self.trace_dir is None:
+            return
+        def lane(l):
+            if l is None:
+                return None
+            pts = np.asarray(l.center.points, dtype=float)
+            step = max(1, len(pts) // 60)
+            return {"width_m": l.width_m, "flow": getattr(l, "flow", None),
+                    "drivable": bool(getattr(l, "drivable", True)),
+                    "points": [[round(float(x), 2), round(float(y), 2)] for x, y in pts[::step]]}
+        row = {"primitive": label, "timestamp": info.get("timestamp"), "ego_speed": scene.ego.speed_mps,
+               "speed_limit_mps": getattr(scene, "speed_limit_mps", None),
+               "occluders": None if getattr(scene, "occluders", None) is None else
+               [[round(a, 2), round(b, 2)] for a, b in scene.occluders if math.hypot(a, b) < 45.0],
+               "route_lane": lane(scene.route_lane), "left": lane(getattr(scene, "left", None)),
+               "right": lane(getattr(scene, "right", None)),
+               "objects": [[o.id, o.kind, bool(o.static), round(o.x, 2), round(o.y, 2), round(o.length_m, 2),
+                            round(o.width_m, 2), round(float(getattr(o, "heading", 0.0)), 3), round(o.vx, 2), round(o.vy, 2)]
+                           for o in scene.objects if math.hypot(o.x, o.y) < 250.0]}
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.trace_dir / "primitives.jsonl", "a") as fh:
+            fh.write(json.dumps(row, default=str) + "\n")
+
+    def log_hold_end(self, orch: Any, name: str, hold: Mapping[str, Any], info: Mapping[str, Any],
+                     privileged_info: Any) -> None:
+        """Record what the verifier saw when a hold ended with NC = 0 (the harness's mid-hold guard)."""
+        if self.trace_dir is None:
+            return
+        verifier = getattr(orch, "verifier", None)
+        last = getattr(verifier, "last_result", None)
+        gates = dict(getattr(last, "gates", {}) or {}) if last is not None else {}
+        if float(gates.get("nc", 1.0)) > 0.0:
+            return
+        ttc = getattr(verifier, "_ttc", None)
+        hits = []
+        for c in (getattr(ttc, "last_collisions", {}) or {}).get("nc", [])[:6]:
+            hits.append({k: c.get(k) for k in ("agent_id", "object_type", "sample_idx", "source", "agent_velo")
+                         if isinstance(c, dict) and k in c} if isinstance(c, dict) else str(c)[:200])
+        agents = []
+        for a in (privileged_info or [])[:80] if isinstance(privileged_info, list) else []:
+            if isinstance(a, dict) and any(h.get("agent_id") == a.get("agent_id") for h in hits if isinstance(h, dict)):
+                agents.append({k: a.get(k) for k in ("agent_id", "object_type", "agent_pos_world", "agent_heading",
+                                                       "agent_velo", "agent_extent", "perception_source")})
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.trace_dir / "primitives.jsonl", "a") as fh:
+            fh.write(json.dumps({"primitive": name, "event": "hold_ended_nc0", "frame": info.get("frame"),
+                                 "timestamp": info.get("timestamp"), "ego_pos": info.get("ego_pos"),
+                                 "ego_rot": info.get("ego_rot"), "ego_velo": info.get("ego_velo"),
+                                 "gates": gates, "hits": hits, "hit_agents": agents,
+                                 "privileged_type": type(privileged_info).__name__,
+                                 "n_agents": len(privileged_info) if hasattr(privileged_info, "__len__") else None},
+                                default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)) + "\n")
 
     def _log_event(self, ladder_name: str, event: str, info: Mapping[str, Any]) -> None:
         if self.trace_dir is None:
@@ -350,7 +567,7 @@ class Bridge:
     def _plan(self, ladder_name: str, values: Mapping[str, Any], info: Mapping[str, Any], privileged_info: Any,
               output_num_poses: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         prim, fixed = self.resolve(ladder_name)
-        scene = scene_from_info(info, privileged_info)
+        scene = self._scene(info, privileged_info)
         full = {**dict(values), **fixed}
         plan = unroll(prim, scene, full, ranges=self.library.range_of(prim.name))
         self._log(ladder_name, plan, info)
@@ -426,7 +643,7 @@ class Bridge:
             return
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         row = {"primitive": ladder_name, "library": self.library.digest, "frame": info.get("frame"),
-               "args": plan.args, "status": plan.status, "reason": plan.reason,
+               "timestamp": info.get("timestamp"), "args": plan.args, "status": plan.status, "reason": plan.reason,
                "duration_s": round(plan.duration, 2), "path": plan.path(),
                "transitions": [[round(t.t, 2), t.src, t.dst, t.guard, t.interrupt] for t in plan.transitions]}
         with open(self.trace_dir / "primitives.jsonl", "a") as fh:
@@ -511,6 +728,70 @@ PATCHED = ("materialize_recovery_primitive", "materialize_recovery_action_profil
 CLOSED_LOOP_PRIMITIVES = tuple(p for p in os.environ.get("RELAY_CLOSED_LOOP_PRIMITIVES", "lane_bypass,back_bypass").split(",") if p)
 
 
+REROLL_EVERY_S = 0.5
+STAND_ON_REJECT_MAX_S = 6.0
+
+
+def _forced() -> Optional[Dict[str, Any]]:
+    """``RELAY_FORCE_PRIMITIVE``: test one primitive on its own (12/17).  From game time
+    ``RELAY_FORCE_AT_S`` on, the orchestrator does not run System 0 or System 1: the named primitive
+    (ladder name, e.g. ``lane_bypass_left``; arguments from ``RELAY_FORCE_ARGS`` as JSON, the rest the
+    primitive's defaults) runs closed loop until it ends, unverified and without the harness's NC/DAC
+    guards; then the car brakes in place.  Off unless set."""
+    name = os.environ.get("RELAY_FORCE_PRIMITIVE", "")
+    if not name:
+        return None
+    import json as _json
+    try:
+        args = _json.loads(os.environ.get("RELAY_FORCE_ARGS", "") or "{}")
+    except ValueError:
+        args = {}
+    return {"name": name, "args": dict(args), "at_s": float(os.environ.get("RELAY_FORCE_AT_S", "0") or 0.0),
+            "max_s": float(os.environ.get("RELAY_FORCE_MAX_S", "180") or 180.0)}
+
+
+def _stand_on_reject() -> bool:
+    return os.environ.get("RELAY_STAND_ON_REJECT", "0") not in ("", "0", "false", "False")
+
+
+def _out_of_lane(scene: Scene) -> bool:
+    """Whether a corner of the car is past an edge of its route lane (the car is at the origin, heading 0)."""
+    lane = scene.route_lane
+    if lane is None:
+        return False
+    lim = scene.ego.limits
+    corners = box_corners(0.0, 0.0, 0.0, lim.length_m, lim.width_m)
+    _, d = lane.center.project_many(corners)
+    return float(np.max(np.abs(d))) > 0.5 * lane.width_m
+
+
+def _renew_s() -> float:
+    try:
+        return float(os.environ.get("RELAY_CLOSED_LOOP_RENEW_S", "0") or 0.0)
+    except ValueError:
+        return 0.0
+
+
+def _reroll_enabled() -> bool:
+    return os.environ.get("RELAY_CLOSED_LOOP_REROLL", "0") not in ("", "0", "false", "False")
+
+
+def _signed_speed_enabled() -> bool:
+    return os.environ.get("RELAY_SIGNED_SPEED", "0") not in ("", "0", "false", "False")
+
+
+def _signed(scene: Scene, plan: Plan, t: float) -> Scene:
+    """``ego_velo`` has no sign: while the plan being played reverses, the car is moving backward, so
+    give the scene a negative speed (12/17).  Otherwise every re-plan of a reverse step starts by
+    braking a car it believes rolls forward, and the reverse crawls."""
+    if not _signed_speed_enabled() or not plan.samples or scene.ego.speed_mps <= 0.0:
+        return scene
+    s = min(plan.samples, key=lambda smp: abs(smp.t - t))
+    if s.speed < -0.05:
+        return replace(scene, ego=replace(scene.ego, speed_mps=-scene.ego.speed_mps))
+    return scene
+
+
 def _closed_loop_enabled() -> bool:
     return os.environ.get("RELAY_CLOSED_LOOP", "0") not in ("", "0", "false", "False")
 
@@ -522,15 +803,105 @@ def _wrap_hold(original, bridge: "Bridge"):
         except Exception:
             import logging
             logging.getLogger(__name__).exception("relay closed-loop hold tick failed; playing the committed plan")
-        return original(self, info, privileged_info)
+        hold = getattr(self, "_recovery_hold", None)
+        name = str(hold.get("name", "")) if hold else ""
+        if hold and hold.get("_relay_forced"):
+            # testing the primitive on its own: no NC gate (needs privileged_info) and no DAC guard
+            saved = getattr(self, "recovery_hold_dac_guard", False)
+            self.recovery_hold_dac_guard = False
+            try:
+                out = original(self, info, None)
+            finally:
+                self.recovery_hold_dac_guard = saved
+            if getattr(self, "_recovery_hold", None) is None:
+                bridge.force_end(self, name, hold, info)
+            return out
+        out = original(self, info, privileged_info)
+        if (hold and getattr(self, "_recovery_hold", None) is None and name != "brake"
+                and hold.get("outcome", hold.get("_outcome")) not in ("completed",)):
+            try:                                  # diagnostics only: why the harness ended the hold
+                bridge.log_hold_end(self, name, hold, info, privileged_info)
+            except Exception:
+                pass
+        return out
     return _mark(_step_recovery_hold, original)
+
+
+def _force_end(self_bridge: "Bridge", orch: Any, name: str, hold: Mapping[str, Any], info: Mapping[str, Any]) -> None:
+    cl = hold.get("_relay_cl") or {}
+    ex = cl.get("ex")
+    state = getattr(orch, "_relay_force_state", None)
+    if state is not None:
+        state["done"] = True
+    if ex is not None:
+        self_bridge._log(name + "@forced_end", ex.plan, info)
+
+
+Bridge.force_end = _force_end
+
+
+def _wrap_step(original, bridge: "Bridge"):
+    """Orchestrator.step in forced mode: see :func:`_forced`."""
+    def step(self, *, obs, info, info_history, privileged_info=None, frame_index=None):
+        spec = _forced()
+        now = float((info or {}).get("timestamp", 0.0) or 0.0)
+        if spec is None or now < spec["at_s"]:
+            return original(self, obs=obs, info=info, info_history=info_history,
+                            privileged_info=privileged_info, frame_index=frame_index)
+        state = self.__dict__.setdefault("_relay_force_state", {"started": False, "done": False, "t0": now})
+        if not state["started"]:
+            state["started"] = True
+            self._recovery_hold = None
+            try:
+                ok = bridge.force_start(self, spec, info, privileged_info)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("relay forced primitive failed to start")
+                ok = False
+            if not ok:
+                state["done"] = True
+                bridge._log_event(str(spec["name"]), "forced_not_applicable", info)
+        if not state["done"] and now - float(state["t0"]) > float(spec["max_s"]):
+            state["done"] = True
+            bridge._log_event(str(spec["name"]), "forced_timeout", info)
+            self._recovery_hold = None
+        hold = getattr(self, "_recovery_hold", None)
+        if hold is not None:
+            out = self._step_recovery_hold(info, privileged_info)
+            if out is not None:
+                return out
+        n = int(getattr(self, "_last_output_num_poses", 6) or 6)
+        return self._recovery_emergency_brake_result({"name": "forced_done", "output_num_poses": n},
+                                                     info=info, guard="forced_done", details={})
+    return _mark(step, original)
+
+
+def _wrap_begin(original):
+    """Forced mode, before the hand-over (warm-up, logged controls applied): no recovery selection, so
+    System 1 is not called; the incoming result stands."""
+    def _begin_commit_and_hold(self, result, *a, **k):
+        if _forced() is not None:
+            return result
+        return original(self, result, *a, **k)
+    return _mark(_begin_commit_and_hold, original)
 
 
 def patch_module(module: Any, bridge: Bridge) -> List[str]:
     """Replace the harness functions an imported module holds; returns the names it replaced."""
     done = []
+    orch_cls = getattr(module, "Orchestrator", None)
+    if orch_cls is not None and _forced() is not None and getattr(module, "__name__", "") == "agenticdriving.orchestrator":
+        original = orch_cls.__dict__.get("step")
+        if original is not None and not getattr(original, "_relay_bridge", False):
+            orch_cls.step = _wrap_step(original, bridge)
+            done.append("Orchestrator.step (forced)")
     mixin = getattr(module, "RecoveryHoldMixin", None)
-    if mixin is not None and _closed_loop_enabled():
+    if mixin is not None and _forced() is not None:
+        original = mixin.__dict__.get("_begin_commit_and_hold")
+        if original is not None and not getattr(original, "_relay_bridge", False):
+            mixin._begin_commit_and_hold = _wrap_begin(original)
+            done.append("RecoveryHoldMixin._begin_commit_and_hold (forced)")
+    if mixin is not None and (_closed_loop_enabled() or _forced() is not None):
         original = mixin.__dict__.get("_step_recovery_hold")
         if original is not None and not getattr(original, "_relay_bridge", False):
             mixin._step_recovery_hold = _wrap_hold(original, bridge)

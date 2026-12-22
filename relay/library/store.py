@@ -27,7 +27,7 @@ import re
 import shutil
 import sys
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
@@ -38,12 +38,21 @@ from relay.library.execute import Plan, applicable, unroll
 from relay.library.scene import Scene
 
 
+SCENE_OPTIONS = {
+    # vehicles perceived at the same place as some time ago are standing, whatever velocity
+    # perception reports: {"radius_m": .., "min_age_s": .., "max_age_s": .., "max_mps": ..}
+    "stationary_vehicles",
+}
+
+
 @dataclass
 class Library:
     path: Path
     primitives: Dict[str, Primitive]
     ranges: Dict[str, Dict[str, Any]]
     digest: str
+    # how the bridge prepares the scene it hands the primitives (``scene.json``; empty: as perceived)
+    scene: Dict[str, Any] = field(default_factory=dict)
 
     def __getitem__(self, name: str) -> Primitive:
         return self.primitives[name]
@@ -117,11 +126,19 @@ def load_library(path: Path) -> Library:
             if name not in prims:
                 raise ValueError(f"ranges.json: unknown primitive {name!r}")
             _validate_ranges(prims[name], r)
-    return Library(path=path, primitives=prims, ranges=ranges, digest=digest.hexdigest()[:16])
+    scene: Dict[str, Any] = {}
+    sfile = path / "scene.json"
+    if sfile.exists():
+        digest.update(b"scene.json\0" + sfile.read_bytes())
+        scene = json.loads(sfile.read_text())
+        unknown = set(scene) - set(SCENE_OPTIONS)
+        if unknown:
+            raise ValueError(f"scene.json: unknown options {sorted(unknown)}")
+    return Library(path=path, primitives=prims, ranges=ranges, digest=digest.hexdigest()[:16], scene=scene)
 
 
 _VERSION = re.compile(r"^v(\d{4})$")
-_CONTENT = ("*.py", "ranges.json")          # what a version consists of (and what its digest covers)
+_CONTENT = ("*.py", "ranges.json", "scene.json")   # what a version consists of (and what its digest covers)
 
 
 def write_ranges(directory: Path, ranges: Mapping[str, Mapping[str, Any]]) -> None:

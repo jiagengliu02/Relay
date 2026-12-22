@@ -53,7 +53,8 @@ MAX_WINDOW = 1200              # ... at most 60 s after the hand-over
 COLLISIONS = ("collisions_vehicle", "collisions_layout", "collisions_pedestrian")
 
 
-def start_of(episode: str, source: str = SOURCE) -> Dict[str, object]:
+def start_of(episode: str, source: str = SOURCE, after_failure: int = AFTER_FAILURE,
+             max_window: int = MAX_WINDOW) -> Dict[str, object]:
     """Hand-over step, window and replay controls of one route of the source run."""
     run = ARTIFACTS / "carla" / source
     index = ARTIFACTS / "sources" / f"carla_{source}"
@@ -68,7 +69,7 @@ def start_of(episode: str, source: str = SOURCE) -> Dict[str, object]:
     failed_step = before[-1] if hits and before else first_step
     anchor = failed_step if failed_step - LEAD <= EXACT_STEPS else first_step
     handover = max(1, anchor - LEAD)
-    window_end = min(end_step, handover + MAX_WINDOW) + AFTER_FAILURE
+    window_end = min(end_step, handover + max_window) + after_failure
     scen = next((run / "episodes" / episode / "scenarios").glob("RouteScenario_*"))
     n = len(list(scen.glob("predictions/*.json")))
     rid = episode.rsplit("_", 1)[1]
@@ -112,12 +113,13 @@ def run_one(job: Dict[str, object], slot, name: str) -> Dict[str, object]:
     (ARTIFACTS / "carla" / name).mkdir(parents=True, exist_ok=True)
     cj = px.prepare(Path(job["library"]), st["episode"], label, gpu, port, port + 200, px.HANDOVER_AGENT,
                     {"REPLAY_CONTROLS": str(controls), "HANDOVER_STEP": str(st["handover"]),
-                     "WARMUP_STEPS": str(WARMUP)},
+                     "WARMUP_STEPS": str(WARMUP), **dict(job.get("env") or {})},
                     st["sim_limit_sec"], old_world=True, overrides=SOURCE_OVERRIDES)
     t0 = time.time()
     rc = px.run(cj)
     out = {"episode": st["episode"], "arm": job["arm"], "library": job["library"], "repeat": job["repeat"],
-           "group": job["group"], "run": str(cj.run_dir), "exit": rc, "wall_sec": round(time.time() - t0),
+           "group": job["group"], "env": dict(job.get("env") or {}), "run": str(cj.run_dir), "exit": rc,
+           "wall_sec": round(time.time() - t0),
            "handover": st["handover"], **outcome(cj.run_dir)}
     return out
 
@@ -155,6 +157,14 @@ def main() -> int:
     ap.add_argument("--regression-repeats", type=int, default=2)
     ap.add_argument("--slots", default="7:30500,7:32000,0:31000,0:33000,3:31500,3:33500",
                     help="gpu:port of every parallel run (TM port = port + 200)")
+    ap.add_argument("--a-env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment for arm A's runs (repeatable)")
+    ap.add_argument("--b-env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment for arm B's runs (repeatable), e.g. RELAY_PERCEPTION_VELOCITY_CHECK=1")
+    ap.add_argument("--after-failure", type=int, default=AFTER_FAILURE,
+                    help="window: steps after the source failure (default 400 = 20 s)")
+    ap.add_argument("--max-window", type=int, default=MAX_WINDOW,
+                    help="window: at most this many steps after the hand-over, before --after-failure")
     ap.add_argument("--summary", action="store_true")
     args = ap.parse_args()
     if args.summary:
@@ -169,7 +179,7 @@ def main() -> int:
     jobs = []
     for group, names, reps in groups:
         for ep in [e for e in names.split(",") if e]:
-            st = start_of(ep)
+            st = start_of(ep, after_failure=args.after_failure, max_window=args.max_window)
             starts[ep] = st
             path = out_dir / "controls" / f"{ep}.jsonl"
             if not path.exists():
@@ -180,7 +190,7 @@ def main() -> int:
                     if lib is None:                       # one arm only (the other can follow later)
                         continue
                     jobs.append({"start": st, "arm": arm, "library": str(Path(lib).resolve()), "repeat": r,
-                                 "group": group})
+                                 "group": group, "env": dict(kv.split("=", 1) for kv in (args.b_env if arm == "B" else args.a_env))})
     (out_dir / "starts.json").write_text(json.dumps(starts, indent=1) + "\n")
     (out_dir / "eval.json").write_text(json.dumps(vars(args), indent=1, default=str) + "\n")
     results = out_dir / "results.jsonl"
