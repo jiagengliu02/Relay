@@ -2,4 +2,6 @@ artifacts/
 __pycache__/
 *.pyc
 .scratch/
+# CARLA server HOME (relay/sim/carla_runner.py: CARLA_SERVER_HOME). The server writes crash reports and
+# rewrites most ini files here at run time; only Engine.ini (no async level/texture streaming) is tracked.
 carla_config/
